@@ -88,7 +88,9 @@ IceTransportController::IceTransportController(
   starting_bitrates_ = starting_bitrates;
   disable_receiver_padding_probing_ = disable_receiver_padding_probing;
   media_config_.desktop_realtime_rate_control = desktop_realtime_rate_control;
-  media_config_.max_frame_rate = video_frame_rate == 30 ? 30 : 60;
+  media_config_.max_frame_rate =
+      (video_frame_rate >= 15 && video_frame_rate <= 240) ? video_frame_rate
+                                                          : 60;
   media_config_.video_content_type = video_content_type;
   media_config_.video_degradation_preference =
       video_degradation_preference;
@@ -2999,6 +3001,13 @@ int IceTransportController::UpdateVideoBitrateLimit(int max_bitrate_bps) {
     if (!self || !self->is_running_.load()) return;
     if (self->video_bitrate_limit_bps_ == max_bitrate_bps) return;
     self->video_bitrate_limit_bps_ = max_bitrate_bps;
+    {
+      std::unique_lock lock(self->stream_senders_mutex_);
+      self->media_config_.max_bitrate =
+          max_bitrate_bps > kDefaultMaxEncoderBitrateBps
+              ? max_bitrate_bps
+              : kDefaultMaxEncoderBitrateBps;
+    }
     if (self->controller_)
       self->controller_->SetMaxTotalAllocatedBitrate(
           DataRate::BitsPerSec(max_bitrate_bps));
