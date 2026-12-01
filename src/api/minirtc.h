@@ -152,7 +152,7 @@ enum MiniRtcVideoQuality {
   MiniRtcVideoQualityHigh
 };
 
-/// Preferred native video codec. H.265 requires hardware HEVC Main encoding and decoding.
+/// Preferred native video codec. H.265 requires hardware HEVC Main decoding and, for video senders, encoding.
 enum class MiniRtcVideoCodec : uint8_t { H264 = 0, AV1 = 1, H265 = 2 };
 
 /// Encoding policy for desktop content. Zero selects the low-load policy.
@@ -195,6 +195,8 @@ enum MiniRtcNativeVideoFrameType : uint32_t {
   MiniRtcNativeVideoFrameAndroidMediaCodec = 4,
   /// Immutable D3D11 NV12 texture with a DXGI shared handle (Windows input).
   MiniRtcNativeVideoFrameD3D11Nv12 = 5,
+  /// Decoded NV12 texture on the decoder device (Windows output).
+  MiniRtcNativeVideoFrameD3D11DecodedNv12 = 6,
 };
 
 /// NV12 planes in CPU memory. Strides are bytes per row, including padding.
@@ -246,6 +248,14 @@ typedef union {
     /// Release it through the returned descriptor, including on validation failure.
     const MiniRtcNativeVideoFrame* (*scale)(void* owner, uint32_t width, uint32_t height);
   } d3d11_nv12;
+  /// Immutable ID3D11Texture2D, subresource 0. Use its owning device.
+  /// width/height describe the visible aperture. copy_to_nv12 crops and
+  /// converts to the API's standard BT.601 limited range.
+  struct {
+    void* texture;
+    uint32_t crop_x, crop_y;
+    uint32_t full_range, bt709;
+  } d3d11_decoded_nv12;
   /// NV12 CVPixelBufferRef; use Apple APIs for plane access.
   void* cv_pixel_buffer;
 } MiniRtcNativeVideoFramePayload;
@@ -544,7 +554,7 @@ typedef struct {
 
   /// Adaptation/quality preset.
   MiniRtcVideoQuality video_quality;
-  /// 30 or 60 fps; other values normalize to 60.
+  /// 30, 60, 120 or 144 fps; other values normalize to 60.
   uint32_t video_frame_rate;
   /// Adaptation priority.
   MiniRtcVideoDegradationPreference video_degradation_preference;
@@ -810,6 +820,10 @@ MINIRTC_API int MiniRtcSetAnnouncementCacheDirectory(MiniRtcPeerPtr* peer_ptr,
  */
 MINIRTC_API int MiniRtcReconnectSignal(MiniRtcPeerPtr* peer_ptr);
 
+/** Check an authenticated socket after a wake or network change. Existing
+ * login attempts and reconnect backoff continue on their original schedule. */
+MINIRTC_API int MiniRtcVerifySignal(MiniRtcPeerPtr* peer_ptr);
+
 // -----------------------------------------------------------------------------
 // Stream registration
 // -----------------------------------------------------------------------------
@@ -882,7 +896,7 @@ MINIRTC_API int MiniRtcSendVideoFrameToPeer(MiniRtcPeerPtr* peer_ptr,
 /** Apply live outgoing video settings to one connected peer without
  * reconnecting. Returns 0 when applied, -1 for invalid settings, an unknown
  * peer, an unsupported transport, or encoder initialization failure. Continue
- * supplying frames (up to 60 fps). Waits for the encode queue; never call from
+ * supplying frames (up to 144 fps). Waits for the encode queue; never call from
  * an encoder or encoded-frame callback. Safe to call from the received-data
  * callback.
  */

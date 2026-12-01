@@ -22,9 +22,11 @@ MiniRtcConnection::MiniRtcConnection(std::shared_ptr<SystemClock> clock,
       media_stream_ids_(media_stream_ids),
       callbacks_(callbacks) {
   // The encoded-frame callback promises H.264 Annex B to its consumer.
+  // A controller with no outgoing video streams only needs a decoder.
   if (!callbacks_.on_receive_encoded_video && info_.hardware_acceleration &&
-      VideoEncoderFactory::CheckIsHardwareAccelerationSupported(VideoCodecType::H265) &&
-      VideoDecoderFactory::CheckIsHardwareAccelerationSupported(VideoCodecType::H265)) {
+      VideoDecoderFactory::CheckIsHardwareAccelerationSupported(VideoCodecType::H265) &&
+      (media_stream_ids_.video.empty() ||
+       VideoEncoderFactory::CheckIsHardwareAccelerationSupported(VideoCodecType::H265))) {
     video_payload_types_.push_back(rtp::H265);
     if (info_.video_codec == MiniRtcVideoCodec::H265) preferred_video_pt_ = rtp::H265;
   }
@@ -265,7 +267,8 @@ void MiniRtcConnection::ProcessIceWorkMsg(const IceWorkMsg& msg) {
       ice_transport_->SetOnReceiveFunc(callbacks_.on_receive_video_frame,
                                        callbacks_.on_receive_audio_buffer,
                                        callbacks_.on_receive_data_buffer,
-                                       callbacks_.on_receive_encoded_video);
+                                       callbacks_.on_receive_encoded_video,
+                                       callbacks_.on_first_video_frame);
 
       ice_transport_->SetOnSelectedRoute(callbacks_.on_selected_route);
       ice_transport_->SetOnReceiveNetStatusReportFunc(
@@ -333,7 +336,8 @@ void MiniRtcConnection::ProcessIceWorkMsg(const IceWorkMsg& msg) {
       ice_transport_->SetOnReceiveFunc(callbacks_.on_receive_video_frame,
                                        callbacks_.on_receive_audio_buffer,
                                        callbacks_.on_receive_data_buffer,
-                                       callbacks_.on_receive_encoded_video);
+                                       callbacks_.on_receive_encoded_video,
+                                       callbacks_.on_first_video_frame);
 
       ice_transport_->SetOnSelectedRoute(callbacks_.on_selected_route);
       ice_transport_->SetOnReceiveNetStatusReportFunc(
