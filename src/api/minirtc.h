@@ -152,7 +152,7 @@ enum MiniRtcVideoQuality {
   MiniRtcVideoQualityHigh
 };
 
-/// Preferred native video codec. H.265 requires hardware HEVC Main decoding and, for video senders, encoding.
+/// Preferred native video codec. H.265 requires hardware HEVC Main encoding to send and decoding to receive.
 enum class MiniRtcVideoCodec : uint8_t { H264 = 0, AV1 = 1, H265 = 2 };
 
 /// Encoding policy for desktop content. Zero selects the low-load policy.
@@ -366,7 +366,8 @@ typedef struct {
  * @brief Per-media and aggregate transport statistics.
  *
  * Native transport reports approximately once per second. Totals sum video,
- * audio, and data counters/rates. In the current implementation,
+ * audio, and data counters/rates. Per-media and total bitrates saturate at
+ * UINT32_MAX bits per second. In the current implementation,
  * total_inbound_stats.loss_rate also sums the three loss fractions: it is not
  * a weighted aggregate and may exceed 1. Availability depends on the backend;
  * an initial login report contains zero counters, unavailable RTT and MiniRtcTraversalUnknown.
