@@ -107,7 +107,8 @@ class IceTransportController
 
   uint32_t AddVideoSendChannel(const std::string& channel_name);
   uint32_t GetVideoRtxSsrc(const std::string& channel_name);
-  uint32_t AddAudioSendChannel(const std::string& channel_name);
+  uint32_t AddAudioSendChannel(const std::string& channel_name,
+                               MiniRtcAudioContentType content_type);
   uint32_t AddDataSendChannel(const std::string& channel_name, bool reliable);
 
   uint32_t AddVideoReceiveChannel(const std::string& channel_name,
@@ -132,6 +133,7 @@ class IceTransportController
   int UpdateVideoSettings(MiniRtcVideoQuality quality, int frame_rate,
                           MiniRtcVideoDegradationPreference preference);
 
+  int RequestRemoteVideoKeyFrame(const std::string& channel_name);
   void FullIntraRequest();
   void FullIntraRequest(const std::string& channel_name) {
     if (channel_name.empty()) {
@@ -250,6 +252,7 @@ class IceTransportController
     std::optional<uint32_t> rtx_ssrc;
     StreamType type;
     StreamDirection direction;
+    MiniRtcAudioContentType audio_content_type = MiniRtcAudioContentType::Speech;
 
     std::optional<int> target_width;
     std::optional<int> target_height;
@@ -264,6 +267,7 @@ class IceTransportController
     VideoEncoderRateControl video_rate_control;
     VideoSendDiagnostics video_send_diagnostics;
     EncoderInputCadence encoder_input_cadence;
+    std::optional<int> admission_frame_rate;
     int applied_input_frame_rate = 0;
     FecAdaptationController fec_controller;
     FecProtectionConfig fec_protection;
@@ -305,6 +309,7 @@ class IceTransportController
     std::optional<int> mapped_target_height;
     bool resolution_upgrade_network_blocked = false;
     bool freeze_resolution = false;
+    int64_t last_static_detail_refresh_ms = -1;
     bool static_content_candidate = false;
     bool static_content_candidate_initialized = false;
     int64_t static_content_candidate_since_ms = 0;
@@ -647,6 +652,7 @@ class IceTransportController
   mutable std::mutex transport_feedback_adapter_mutex_;
   std::unique_ptr<CongestionControl> controller_;
   BitrateProber prober_;
+  TaskQueue bulk_data_queue_{"bulk data", TaskQueue::Precision::kHigh};
   TaskQueue data_queue_{"data channels", TaskQueue::Precision::kHigh};
   std::shared_ptr<TaskQueue> task_queue_cc_;
   std::shared_ptr<TaskQueue> task_queue_pacer_;
@@ -682,6 +688,7 @@ class IceTransportController
   bool audio_codec_inited_ = false;
 
  private:
+  int applied_probe_limit_bps_ = -1;  // Congestion queue.
   int video_bitrate_limit_bps_ = 0;  // Accessed only on the congestion queue.
   int64_t target_bitrate_ = 0;
   int64_t available_transport_bitrate_ = 0;

@@ -12,6 +12,13 @@ package("websocketpp")
         "00cb9fc3af60d3115ae66dfb6da7b3e3698a29b9644e4c7a5328cee465c98e10")
     add_patches("0.8.2", path.join(os.scriptdir(), "patches", "tls_diagnostics_0.8.2.patch"),
         "4e585b02b521e32384275d21507d481e9148d92e8a548380a3695a385181de1b")
+    add_patches("0.8.2", path.join(os.scriptdir(), "patches", "proxy_handshake_0.8.2.patch"),
+        "ebd05d68e348a656cc5782b8922f42be93db61c4a6d6a75b28da0b78ce2fa1cd")
+    add_patches("0.8.2", path.join(os.scriptdir(), "patches", "resolved_connect_0.8.2.patch"),
+        "8f104fde419f58d6049d518b97857b387574ed39425aa1153169fa369e632735")
+    add_configs("resolved_connect", {default = true, type = "boolean", readonly = true,
+        description = "Custom TCP connection handling after DNS resolution"})
+    add_configs("proxy_handshake", {default = true, type = "boolean", readonly = true, description = "Custom proxy negotiation before TLS"})
     add_configs("tls_diagnostics_revision", {default = "2", type = "string", readonly = true,
         description = "Optional native TLS handshake and shutdown diagnostics"})
     -- Use a new package hash so prebuilt images/caches cannot reuse unpatched headers.

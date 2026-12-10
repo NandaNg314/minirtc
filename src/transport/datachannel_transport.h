@@ -48,6 +48,7 @@ class Stream {
   std::mutex audio_encode_mutex_;
   std::mutex video_admission_mutex_;
   VideoFrameCadence video_frame_cadence_;
+  int network_frame_rate_ = 0;  // Encode queue, before decoder pressure.
   std::atomic<int> adapted_frame_rate_{60};
   uint64_t audio_sample_count_ = 0;
   uint32_t ssrc_ = 0;
@@ -73,7 +74,8 @@ class DataChannelTransport
                        std::shared_ptr<::rtc::PeerConnection> peer_connection,
                        std::string local_id, std::string remote_id,
                        bool offer_peer,
-                       std::function<void(bool)> on_selected_route = {});
+                       std::function<void(bool)> on_selected_route = {},
+                       int max_network_bps = kDefaultMaxNetworkBitrateBps);
   ~DataChannelTransport();
 
   void Shutdown();
@@ -111,7 +113,8 @@ class DataChannelTransport
 
   void AddVideoStream(std::string stream_id, std::shared_ptr<Stream> stream);
 
-  void AddAudioStream(std::string stream_id, std::shared_ptr<Stream> stream);
+  void AddAudioStream(std::string stream_id, std::shared_ptr<Stream> stream,
+                      MiniRtcAudioContentType content_type);
 
   void AddDataStream(std::string stream_id,
                      std::shared_ptr<::rtc::DataChannel> stream);
@@ -153,6 +156,7 @@ class DataChannelTransport
   std::mutex feedback_mutex_;
   uint64_t feedback_sequence_ = 0;
   int64_t last_feedback_ms_ = -1;
+  int64_t last_frame_refresh_ms_ = -1;
   int64_t last_receiver_log_ms_ = -1;
   std::atomic<bool> b_force_i_frame_;
   std::mutex force_i_frame_streams_mutex_;

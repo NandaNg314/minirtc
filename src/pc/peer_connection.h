@@ -27,8 +27,10 @@
 #include "video_decoder_factory.h"
 #include "video_encoder_factory.h"
 #include "ws_client.h"
+#include "tracked_join.h"
 #include "reconnect_login.h"
 #include "announcement_sync.h"
+#include "client_diagnostics.h"
 
 namespace minirtc {
 
@@ -54,6 +56,8 @@ typedef struct {
   bool use_cfg_file;
   const char* cfg_path;
 
+  std::string signaling_proxy;
+  NetworkProxyPtr network_proxy;
   const char* signal_server_ip;
   int signal_server_port;
   bool hardware_acceleration;
@@ -105,14 +109,16 @@ class PeerConnection {
                                MiniRtcTurnMode turn_mode,
                                std::optional<bool> desktop_realtime_rate_control = std::nullopt);
 
-  int Join(const std::string& transmission_id);
+  int Join(const std::string& transmission_id, uint64_t attempt_id = 0, uint32_t timeout_ms = 0);
+  MiniRtcJoinProgress PollJoin(uint64_t attempt_id);
+  void CancelJoin(uint64_t attempt_id);
 
   int Leave(const std::string& transmission_id);
   int DisconnectPeer(const std::string& transmission_id,
                       const std::string& remote_user_id);
 
   int AddVideoStream(const char* stream_id);
-  int AddAudioStream(const char* stream_id);
+  int AddAudioStream(const char* stream_id, MiniRtcAudioContentType content_type);
   int AddDataStream(const char* stream_id, bool reliable);
 
   int ReleaseAllIceTransmission();
@@ -122,6 +128,7 @@ class PeerConnection {
   MiniRtcSignalStatus GetSignalStatus();
 
   int SendVideoFrame(const MiniRtcVideoFrame* video_frame, const char* stream_id);
+  int RequestRemoteVideoKeyFrame(const std::string& remote_id, const char* stream_id);
   int RequestVideoKeyFrame(const char* stream_id);
   int RequestAllVideoKeyFrames();
   int UpdateVideoBitrateLimit(const std::string& remote_id, int max_bitrate_bps);
@@ -153,16 +160,20 @@ class PeerConnection {
 
   int64_t GetSystemTimeMicros();
 
+  void SetDiagnosticDirectory(const char* directory) { diagnostic_directory_ = directory; }
   void SetAnnouncementCacheDirectory(const char* path) {
     announcements_ = std::make_unique<AnnouncementSync>(std::filesystem::u8path(path));
   }
   int SendSignalMessage(const char* message, size_t size);
 
-  int VerifySignal();
+  int VerifySignal(bool after_resume = false);
   int ForceSignalReconnect();
 
  private:
+  std::string diagnostic_directory_;
+  ClientDiagnostics diagnostics_;
   int Login();
+  bool FailPendingOffer();
   int ExchangeSignal(MiniRtcSignalExchangeStage stage, const std::string& message);
   int SendJoinRequestLocked(const std::string& transmission_id);
   void SetSignalStatus(MiniRtcSignalStatus signal_status);
@@ -179,7 +190,7 @@ class PeerConnection {
   void RetirePeerConnection(
       const std::string& remote_user_id,
       const std::shared_ptr<ConnectionInterface>& connection,
-      MiniRtcConnectionStatus status);
+      MiniRtcConnectionStatus status, bool notify = true);
   bool IsCurrentPeerConnection(
       const std::string& remote_user_id,
       const std::shared_ptr<ConnectionInterface>& connection);
@@ -207,6 +218,7 @@ class PeerConnection {
   std::string cfg_signal_server_ip_;
   std::string cfg_signal_server_port_;
   std::optional<IceServerConfiguration> legacy_turn_config_;
+  NetworkProxyPtr network_proxy_;
   bool per_connection_ice_config_ = false;
   std::string cfg_hardware_acceleration_;
   std::string cfg_native_video_output_;
@@ -259,6 +271,8 @@ class PeerConnection {
   MiniRtcSignalStatus signal_status_ = MiniRtcSignalStatus::MiniRtcSignalClosed;
   std::mutex signal_status_mutex_;
   std::optional<std::string> pending_join_transmission_id_;
+  TrackedJoin tracked_join_;
+  bool signal_status_seen_ = false;
   bool join_delivery_enabled_ = false;  // signal_status_mutex_
   uint64_t join_sequence_ = 0;
   struct JoinAttempt {

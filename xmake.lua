@@ -231,6 +231,7 @@ target("ws")
     set_kind("object")
     add_deps("log")
     add_files("src/ws/*.cpp")
+    add_includedirs("src/api")
     add_includedirs("src/ws", {public = true})
 
 target("rtp")
@@ -284,7 +285,7 @@ target("media")
     add_includedirs("src/shared")
     if is_harmony then
         add_files("src/media/video/decode/harmony/*.cpp")
-        add_syslinks("native_media_codecbase", "native_media_core", "native_media_vdec", "hilog_ndk.z", {public = true})
+        add_syslinks("native_media_codecbase", "native_media_core", "native_media_vdec", "native_image", "native_window", "hilog_ndk.z", {public = true})
     end
     if is_os("windows") then
         local amf_sdk = get_config("AMD_AMF_SDK_DIR")
@@ -438,10 +439,25 @@ target("minirtc")
 
     end
 
-    add_installfiles("src/api/minirtc.h", {prefixdir = "include"})
+    add_installfiles("src/api/minirtc.h", "src/api/screen_bitrate.h", {prefixdir = "include"})
 
     -- add_rules("utils.symbols.export_all", {export_classes = true})
 -- after_install(function (target)
 --     os.rm("$(projectdir)/out/lib/*.a")
 --     os.rm("$(projectdir)/out/include/log.h")
 -- end)
+
+-- No sockets or signaling credentials are needed for the TURN policy contract.
+target("turn_policy_test")
+    set_kind("binary")
+    set_default(false)
+    add_files("tests/ice/turn_policy_test.cpp")
+    add_includedirs("src/api", "src/ice")
+    add_packages("nlohmann_json")
+
+target("turn_relay_probe")
+    set_kind("binary")
+    set_default(false)
+    add_files("tests/ice/turn_relay_probe.cpp")
+    add_includedirs("src/api")
+    add_packages("libnice")

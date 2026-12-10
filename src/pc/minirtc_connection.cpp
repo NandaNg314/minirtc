@@ -78,6 +78,10 @@ int MiniRtcConnection::Init() {
       LOG_INFO("Ice closed");
       callbacks_.on_connection_status(MiniRtcConnectionStatus::MiniRtcConnectionClosed, user_id.data(),
                                       user_id.size(), callbacks_.user_data);
+    } else if ("proxy_relay_unavailable" == ice_status) {
+      is_ice_transport_ready_ = false;
+      callbacks_.on_connection_status(MiniRtcConnectionProxyRelayUnavailable, user_id.data(),
+                                      user_id.size(), callbacks_.user_data);
     } else if ("failed" == ice_status) {
       is_ice_transport_ready_ = false;
       // if (offer_peer_ && try_rejoin_with_turn_) {
@@ -126,6 +130,10 @@ int MiniRtcConnection::SendVideoFrame(const MiniRtcVideoFrame* video_frame,
   ice_transport_->SendVideoFrame(video_frame, stream_id);
 
   return 0;
+}
+
+int MiniRtcConnection::RequestRemoteVideoKeyFrame(const char* stream_id) {
+  return ice_transport_ ? ice_transport_->RequestRemoteVideoKeyFrame(stream_id) : -1;
 }
 
 int MiniRtcConnection::RequestVideoKeyFrame(const char* stream_id) {
@@ -294,8 +302,8 @@ void MiniRtcConnection::ProcessIceWorkMsg(const IceWorkMsg& msg) {
       for (auto& stream_id : media_stream_ids_.video) {
         ice_transport_->AddVideoStream(stream_id);
       }
-      for (auto& stream_id : media_stream_ids_.audio) {
-        ice_transport_->AddAudioStream(stream_id);
+      for (const auto& [stream_id, content_type] : media_stream_ids_.audio) {
+        ice_transport_->AddAudioStream(stream_id, content_type);
       }
       for (auto& stream_id_kv : media_stream_ids_.data) {
         ice_transport_->AddDataStream(stream_id_kv.first, stream_id_kv.second);
@@ -364,8 +372,8 @@ void MiniRtcConnection::ProcessIceWorkMsg(const IceWorkMsg& msg) {
       for (auto& stream_id : media_stream_ids_.video) {
         ice_transport_->AddVideoStream(stream_id);
       }
-      for (auto& stream_id : media_stream_ids_.audio) {
-        ice_transport_->AddAudioStream(stream_id);
+      for (const auto& [stream_id, content_type] : media_stream_ids_.audio) {
+        ice_transport_->AddAudioStream(stream_id, content_type);
       }
       for (auto& stream_id_kv : media_stream_ids_.data) {
         ice_transport_->AddDataStream(stream_id_kv.first, stream_id_kv.second);
@@ -375,8 +383,7 @@ void MiniRtcConnection::ProcessIceWorkMsg(const IceWorkMsg& msg) {
       int ret = ice_transport_->SetRemoteSdp(remote_sdp);
       if (0 != ret) {
         LOG_ERROR("Set remote sdp failed");
-        if (info_.direct_policy.enabled())
-          on_ice_status_change_("failed", remote_user_id);
+        on_ice_status_change_("failed", remote_user_id);
         break;
       }
       FlushRemoteIceCandidates();
