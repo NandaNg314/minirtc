@@ -107,7 +107,7 @@ class WindowsCaptureEncoder final : public MediaCodec {
   }
   std::function<void()> PrepareFrameRateLimitUpdate(int fps) override {
     if (!using_capture_adapter_ || using_amf_ || fps <= 0 || fps > 240 ||
-        config_.video_content_type != MiniRtcVideoContentType::ScreenContent ||
+        config_.video_content_type != MiniRtcVideoContentTypeScreenContent ||
         (codec_ != VideoCodecType::H264 && codec_ != VideoCodecType::H265) ||
         D3D11AdapterVendorId(observed_device_.Get()) != kIntelAdapterVendorId)
       return {};
@@ -179,6 +179,8 @@ class WindowsCaptureEncoder final : public MediaCodec {
       // WGC/GDI or a CPU-only output should return to normal backend selection.
       if (using_capture_adapter_ &&
           Clock::now() - last_texture_ >= std::chrono::seconds(1)) {
+        LOG_INFO("No D3D11 NV12 capture texture for one second; restoring the default {} encoder",
+                 VideoCodecMime(codec_));
         observed_device_.Reset();
         RestoreDefault(w, h);
       }

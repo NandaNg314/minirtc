@@ -26,7 +26,7 @@
 #include "dtls_handshake_timer.h"
 #include "glib.h"
 #include "ice_server_config.h"
-#include "minirtc.h"
+#include "minirtc_types.h"
 #include "nat_traversal.h"
 #include "nice/agent.h"
 #include "punch_config.h"
@@ -118,7 +118,7 @@ class IceAgent {
  public:
   bool use_trickle_ice_ = true;
   bool use_reliable_ice_ = false;
-  MiniRtcTurnMode turn_mode_ = MiniRtcTurnMode::MiniRtcTurnDisabled;
+  MiniRtcTurnMode turn_mode_ = MiniRtcTurnDisabled;
   bool enable_srtp_ = true;
 
   IceServerConfiguration ice_config_;

@@ -10,7 +10,7 @@
 #include <utility>
 #include <vector>
 
-#include "minirtc.h"
+#include "minirtc_types.h"
 #include "raw_frame.h"
 #include "resolution_bitrate_limits.h"
 
@@ -20,9 +20,9 @@ class ResolutionAdapter {
  public:
   ResolutionAdapter(MiniRtcVideoQuality video_quality, int video_frame_rate,
                     MiniRtcVideoContentType video_content_type =
-                        MiniRtcVideoContentType::ScreenContent,
+                        MiniRtcVideoContentTypeScreenContent,
                     MiniRtcVideoDegradationPreference video_degradation_preference =
-                        MiniRtcVideoDegradationPreference::MaintainResolution,
+                        MiniRtcVideoDegradationPreferenceMaintainResolution,
                     bool hevc = false);
   ~ResolutionAdapter();
 
