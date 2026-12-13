@@ -3267,7 +3267,7 @@ int IceTransportController::UpdateVideoBitrateLimit(int max_bitrate_bps) {
     {
       std::unique_lock lock(self->stream_senders_mutex_);
       const int base_max =
-          self->media_config_.video_content_type == MiniRtcVideoContentType::ScreenContent
+          self->media_config_.video_content_type == MiniRtcVideoContentTypeScreenContent
               ? kMaxScreenEncoderBitrateBps
               : kDefaultMaxEncoderBitrateBps;
       self->media_config_.max_bitrate =
