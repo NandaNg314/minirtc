@@ -7,7 +7,10 @@
 #ifndef _PEER_CONNECTION_H_
 #define _PEER_CONNECTION_H_
 
+#include <atomic>
+#include <chrono>
 #include <deque>
+#include <filesystem>
 #include <functional>
 #include <iostream>
 #include <map>
@@ -148,6 +151,10 @@ class PeerConnection {
   int64_t GetSystemTimeMicros();
 
   void SetDiagnosticDirectory(const char* directory) { diagnostic_directory_ = directory; }
+  void SetIcePathCacheDirectory(const char* directory) {
+    const auto path = std::filesystem::absolute(std::filesystem::u8path(directory)).u8string();
+    ice_path_cache_directory_.assign(path.begin(), path.end());
+  }
   void SetAnnouncementCacheDirectory(const char* path) {
     announcements_ = std::make_shared<AnnouncementSync>(std::filesystem::u8path(path));
   }
@@ -158,6 +165,7 @@ class PeerConnection {
 
  private:
   std::string diagnostic_directory_;
+  std::string ice_path_cache_directory_;
   void LoggedIn(const nlohmann::json& message);
   int ExchangeSignal(MiniRtcSignalExchangeStage stage, const std::string& message);
   SessionSignaling* Sessions() const { return signaling_ ? signaling_->Sessions() : external_sessions_.get(); }
@@ -308,6 +316,8 @@ class PeerConnection {
   std::unordered_map<std::string, std::shared_ptr<ConnectionInterface>>
       peer_connection_map_;
   std::shared_mutex peer_connection_map_mutex_;
+  std::atomic<std::chrono::steady_clock::time_point> next_missing_video_warning_{};
+  std::atomic<std::chrono::steady_clock::time_point> next_missing_audio_warning_{};
   // Ordered with map updates, delivered without holding the map lock.
   std::deque<std::pair<MiniRtcConnectionStatus, std::string>> pending_statuses_;
   bool dispatching_statuses_ = false;
