@@ -198,10 +198,12 @@ std::unique_ptr<MediaCodec> VideoEncoderFactory::CreateWindowsFallbackEncoder(
     return encoder;
   }
 #if defined(MINIRTC_USE_AMF)
-  // HEVC has no software encoder. Allow the negotiated stream to start
-  // before we receive the first texture from the capture adapter.
-  if (codec_type == VideoCodecType::H265)
-    return CreateAmfVideoEncoder(clock, codec_type, nullptr, config);
+  // Allow negotiated hardware HEVC and AV1 streams on AMD GPUs to start on AMF
+  // before the first D3D11 capture texture arrives, avoiding slow CPU fallback.
+  if (codec_type == VideoCodecType::H265 || codec_type == VideoCodecType::AV1) {
+    if (auto amf = CreateAmfVideoEncoder(clock, codec_type, nullptr, config))
+      return amf;
+  }
 #endif
   // For CPU H.264 and AV1, WmfVideoEncoder tries AMF both during Init and
   // after a running MFT fails, keeping a software fallback for AMF failures.

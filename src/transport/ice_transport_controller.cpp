@@ -3766,7 +3766,7 @@ int IceTransportController::CreateCodecs(rtp::PAYLOAD_TYPE video_pt,
   int ret = -1;
 
   if (rtp::PAYLOAD_TYPE::AV1 == video_pt) {
-#if defined(__APPLE__) || defined(__ANDROID__) || defined(__OHOS__)
+#if defined(_WIN32) || defined(__APPLE__) || defined(__ANDROID__) || defined(__OHOS__)
     ret = ConfigureStreamCodecs(hardware_acceleration_, VideoCodecType::AV1);
 #else
     if (hardware_acceleration_) {

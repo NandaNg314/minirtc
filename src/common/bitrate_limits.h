@@ -17,7 +17,7 @@ inline constexpr int kMaxScreenEncoderBitrateBps = 150'000'000;
 inline constexpr int kMaxEncoderOvershootPercent = 50;
 
 struct StartingBitrates {
-  int direct_bps = 2'500'000;
+  int direct_bps = 8'000'000;
   int relay_bps = 1'500'000;
 
   static bool IsValid(int bps) {

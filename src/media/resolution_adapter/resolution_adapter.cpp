@@ -209,7 +209,7 @@ int ResolutionAdapter::FrameRateForBudget(int media_bps, int width, int height,
   const int delta_fps = std::min(affordable_delta_fps,
                                  VideoAdaptationPolicy::kBalancedFrameRate);
   int accepted = floor;
-  for (int rung : {5, 8, 10, 12, 15, 20, 24, 30, 45, 60, 75, 90, 120, 144}) {
+  for (int rung : {5, 8, 10, 12, 15, 20, 24, 30, 45, 60, 75, 90, 120, 144, 165, 180, 240}) {
     const int fps = std::min(rung, video_frame_rate_);
     if (fps > floor) {
       // Require the full budget to move up. Allow 10% jitter before moving down.
@@ -263,8 +263,11 @@ int ResolutionAdapter::GetStartupResolution(int source_width, int source_height,
     return -1;
   const int64_t source_pixels =
       static_cast<int64_t>(source_width) * source_height;
+  const int startup_cap = video_quality_ == MiniRtcVideoQualityHigh
+                              ? (2560 * 1440)
+                              : (1280 * 720);
   const int max_pixels = static_cast<int>(std::min<int64_t>(
-      source_pixels, std::min(1280 * 720, GetMaxPixelsForQuality())));
+      source_pixels, std::min(startup_cap, GetMaxPixelsForQuality())));
   if (BuildAspectResolution(source_width, source_height, max_pixels,
                                   std::min(320 * 180, max_pixels), max_pixels,
                                   target_width, target_height)) {

@@ -385,12 +385,29 @@ class AmfVideoEncoder final : public MediaCodec {
     if (codec_ == VideoCodecType::H264 &&
         !SetProperty(component, AMF_VIDEO_ENCODER_B_PIC_PATTERN, amf_int64(0)))
       return false;
+    if (codec_ == VideoCodecType::H265 &&
+        config_.video_content_type == MiniRtcVideoContentTypeScreenContent) {
+      // Best-effort sharpness tuning for desktop text on AMD hardware HEVC.
+      component->SetProperty(AMF_VIDEO_ENCODER_HEVC_QUALITY_PRESET,
+                             amf_int64(AMF_VIDEO_ENCODER_HEVC_QUALITY_PRESET_BALANCED));
+      component->SetProperty(AMF_VIDEO_ENCODER_HEVC_MIN_QP_I, amf_int64(12));
+      component->SetProperty(AMF_VIDEO_ENCODER_HEVC_MIN_QP_P, amf_int64(14));
+    }
     if (codec_ == VideoCodecType::AV1) {
       // The default requires 64x16 alignment, which excludes 1920x1080.
       if (!SetProperty(component, AMF_VIDEO_ENCODER_AV1_ALIGNMENT_MODE,
                        amf_int64(AMF_VIDEO_ENCODER_AV1_ALIGNMENT_MODE_NO_RESTRICTIONS))) return false;
       if (config_.av1_level.number && !SetProperty(component, AMF_VIDEO_ENCODER_AV1_LEVEL,
                                                  amf_int64(config_.av1_level.Index()))) return false;
+      if (config_.video_content_type == MiniRtcVideoContentTypeScreenContent) {
+        // Enable AV1 screen-content palette mode & lower min QIndex for crisp desktop text.
+        component->SetProperty(AMF_VIDEO_ENCODER_AV1_QUALITY_PRESET,
+                               amf_int64(AMF_VIDEO_ENCODER_AV1_QUALITY_PRESET_BALANCED));
+        component->SetProperty(AMF_VIDEO_ENCODER_AV1_SCREEN_CONTENT_TOOLS, true);
+        component->SetProperty(AMF_VIDEO_ENCODER_AV1_PALETTE_MODE, true);
+        component->SetProperty(AMF_VIDEO_ENCODER_AV1_MIN_Q_INDEX_INTRA, amf_int64(20));
+        component->SetProperty(AMF_VIDEO_ENCODER_AV1_MIN_Q_INDEX_INTER, amf_int64(24));
+      }
     }
     result = component->Init(amf::AMF_SURFACE_NV12, width, height);
     if (result != AMF_OK) {

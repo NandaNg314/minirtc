@@ -185,9 +185,9 @@ int NvidiaVideoEncoder::InitBackend(const MediaCodecConfig& config,
         encoder_->GetCapabilityValue(codec_guid_, NV_ENC_CAPS_SUPPORT_TEMPORAL_AQ) != 0;
     encodeConfig.rcParams.enableMinQP = 1;
     encodeConfig.rcParams.enableMaxQP = 1;
-    encodeConfig.rcParams.minQP.qpIntra = 18;
-    encodeConfig.rcParams.minQP.qpInterP = 20;
-    encodeConfig.rcParams.minQP.qpInterB = 22;
+    encodeConfig.rcParams.minQP.qpIntra = desktop ? 12 : 18;
+    encodeConfig.rcParams.minQP.qpInterP = desktop ? 14 : 20;
+    encodeConfig.rcParams.minQP.qpInterB = desktop ? 16 : 22;
     encodeConfig.rcParams.maxQP.qpIntra = 35;
     encodeConfig.rcParams.maxQP.qpInterP = 37;
     encodeConfig.rcParams.maxQP.qpInterB = 40;
