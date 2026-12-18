@@ -52,13 +52,16 @@ class RtpPacketToSend : public minirtc::RtpPacket {
 
   ~RtpPacketToSend();
 
-  bool BuildRtxPacket();
+  bool BuildRtxPacket(std::optional<uint8_t> fec_abs_send_time_id = std::nullopt);
 
   // Time in local time base as close as it can to frame capture time.
   webrtc::Timestamp capture_time() const { return capture_time_; }
   void set_capture_time(webrtc::Timestamp time) { capture_time_ = time; }
-  std::optional<webrtc::Timestamp> fec_deadline() const { return fec_deadline_; }
-  void set_fec_deadline(webrtc::Timestamp time) { fec_deadline_ = time; }
+  // Local deadline for FEC or for retransmitting the original media packet.
+  std::optional<webrtc::Timestamp> repair_deadline() const {
+    return repair_deadline_;
+  }
+  void set_repair_deadline(webrtc::Timestamp time) { repair_deadline_ = time; }
 
   void set_packet_type(webrtc::RtpPacketMediaType type);
 
@@ -135,6 +138,10 @@ class RtpPacketToSend : public minirtc::RtpPacket {
   void set_is_key_frame(bool is_key_frame) { is_key_frame_ = is_key_frame; }
   bool is_key_frame() const { return is_key_frame_; }
 
+  // Only the pacer's silent-period padding is a keepalive.
+  void set_is_keepalive(bool keepalive) { is_keepalive_ = keepalive; }
+  bool is_keepalive() const { return is_keepalive_; }
+
   // Indicates if packets should be protected by FEC (Forward Error Correction).
   void set_fec_protect_packet(bool protect) { fec_protect_packet_ = protect; }
   bool fec_protect_packet() const { return fec_protect_packet_; }
@@ -182,11 +189,12 @@ class RtpPacketToSend : public minirtc::RtpPacket {
   rtc::scoped_refptr<rtc::RefCountedBase> additional_data_;
   bool is_first_packet_of_frame_ = false;
   bool is_key_frame_ = false;
+  bool is_keepalive_ = false;
   bool fec_protect_packet_ = false;
   bool is_red_ = false;
   bool send_as_ect1_ = false;
   std::optional<TimeDelta> time_in_send_queue_;
-  std::optional<webrtc::Timestamp> fec_deadline_;
+  std::optional<webrtc::Timestamp> repair_deadline_;
 
  private:
   std::string stream_name_;

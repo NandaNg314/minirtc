@@ -193,7 +193,8 @@ class IceTransport {
   void OnReceiveBuffer(NiceAgent* agent, guint stream_id, guint component_id,
                        guint size, gchar* buffer, gpointer user_ptr);
 
-  void OnDtlsHandshakeDone(gpointer user_ptr);
+  int OnDtlsHandshakeDone(gpointer user_ptr);
+  void MaybeReportSecureReady();
 
   bool ParseRtcpPacket(const uint8_t* buffer, size_t size,
                        RtcpPacketInfo* rtcp_packet_info);
@@ -212,7 +213,7 @@ class IceTransport {
                             RtcpPacketInfo* rtcp_packet_info);
 
   bool HandleCongestionControlFeedback(const RtcpCommonHeader& rtcp_block,
-                                       RtcpPacketInfo* rtcp_packet_info);
+                                       webrtc::Timestamp receive_time);
 
   bool HandleNack(const RtcpCommonHeader& rtcp_block,
                   RtcpPacketInfo* rtcp_packet_info);
@@ -320,10 +321,10 @@ class IceTransport {
  private:
   rtp::PAYLOAD_TYPE prefered_video_payload_type_;
   bool remote_capabilities_got_ = false;
-  rtp::PAYLOAD_TYPE remote_prefered_audio_pt_ = rtp::PAYLOAD_TYPE::UNDEFINED;
   rtp::PAYLOAD_TYPE remote_prefered_data_pt_ = rtp::PAYLOAD_TYPE::UNDEFINED;
   rtp::PAYLOAD_TYPE negotiated_video_pt_ = rtp::PAYLOAD_TYPE::UNDEFINED;
   rtp::PAYLOAD_TYPE negotiated_audio_pt_ = rtp::PAYLOAD_TYPE::UNDEFINED;
+  std::atomic<bool> audio_red_negotiated_{false};
   rtp::PAYLOAD_TYPE negotiated_data_pt_ = rtp::PAYLOAD_TYPE::UNDEFINED;
   std::optional<uint8_t> video_abs_send_time_ext_id_;
   std::optional<uint8_t> video_abs_recv_time_ext_id_;

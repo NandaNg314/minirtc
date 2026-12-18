@@ -6,6 +6,8 @@
 #include <cstdint>
 #include <string_view>
 
+#include "minirtc_types.h"
+
 namespace minirtc {
 
 inline constexpr int kDefaultMaxNetworkBitrateBps = 20'000'000;
