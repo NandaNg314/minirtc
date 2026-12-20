@@ -22,8 +22,6 @@ constexpr int kMaxNackPackets = 1000;
 constexpr TimeDelta kDefaultRtt = TimeDelta::Millis(100);
 constexpr TimeDelta kRttWindow = TimeDelta::Millis(1500);
 constexpr TimeDelta kRepairWindow = TimeDelta::Seconds(5);
-constexpr TimeDelta kRtxLifetime =
-    TimeDelta::Millis(video_recovery::kRtxLifetimeMs);
 // Number of times a packet can be nacked before giving up. Nack is sent at most
 // every RTT.
 constexpr int kMaxNackRetries = 100;
@@ -76,7 +74,7 @@ std::vector<uint16_t> NackRequester::OnReceivedPacket(uint16_t seq_num,
   const bool requested_tail = tail_request_ && tail_request_->sequence == seq_num;
   if (requested_tail) {
     if (source == PacketSource::kRtx)
-      RecordRepair(tail_request_->sent, clock_->CurrentTime());
+      RecordRepair(tail_request_->first_sent, clock_->CurrentTime());
     tail_request_.reset();
   }
 
@@ -92,7 +90,7 @@ std::vector<uint16_t> NackRequester::OnReceivedPacket(uint16_t seq_num,
         // Karn's algorithm. Only an unambiguous RTX measures one exchange.
         // FEC, speculative tail requests and retry trains cannot do so.
         if (info.retries == 1 && !info.send_pending &&
-            now - info.sent_at_time <= kRtxLifetime)
+            now - info.sent_at_time <= RtxLifetime())
           UpdateRtt((now - info.sent_at_time).ms());
       }
       // Only an original packet filling a known hole measures reordering.
@@ -113,18 +111,9 @@ std::vector<uint16_t> NackRequester::OnReceivedPacket(uint16_t seq_num,
     return {};
   }
 
-  if (is_recovered) {
-    recovered_list_.insert(seq_num);
-
-    // Remove old ones so we don't accumulate recovered packets.
-    auto it = recovered_list_.lower_bound(seq_num - kMaxPacketAge);
-    if (it != recovered_list_.begin())
-      recovered_list_.erase(recovered_list_.begin(), it);
-
-    // Do not send nack for packets recovered by FEC or RTX.
-    return {};
-  }
-
+  // A restored packet proves its media sequence arrived. When it leads the
+  // original stream it also exposes any earlier holes, just like an original.
+  // Otherwise a complete FEC/RTX frame can bypass a missing reference.
   if (missing_changed)
     *missing_changed = seq_num != static_cast<uint16_t>(newest_seq_num_ + 1);
   AddPacketsToNack(newest_seq_num_ + 1, seq_num);
@@ -161,16 +150,40 @@ void NackRequester::OnNackBatchSent(
 
 void NackRequester::OnTailNackSent(uint16_t sequence) {
   // Transport callbacks run unlocked. The reply may already have arrived.
-  if (initialized_ && sequence == static_cast<uint16_t>(newest_seq_num_ + 1) &&
-      recovered_list_.find(sequence) == recovered_list_.end()) {
-    tail_request_ = TailRequest{sequence, clock_->CurrentTime()};
-  }
+  if (!initialized_ || sequence != static_cast<uint16_t>(newest_seq_num_ + 1))
+    return;
+  const auto now = clock_->CurrentTime();
+  if (tail_request_ && tail_request_->sequence == sequence)
+    tail_request_->last_sent = now;
+  else
+    tail_request_ = TailRequest{sequence, now, now};
 }
 
 bool NackRequester::ConsumeKeyFrameRequest() {
   const bool request_keyframe = keyframe_request_pending_;
   keyframe_request_pending_ = false;
   return request_keyframe;
+}
+
+bool NackRequester::ClearMissingRun(uint16_t end, uint16_t count,
+                                    std::vector<uint16_t>& nack_batch) {
+  // Use the following frame's hint only when the whole run was lost.
+  // For partial pictures the assembler checks all observed fragment hints.
+  if (!count || count > nack_list_.size()) return false;
+  const uint16_t first = end - count;
+  const auto begin = nack_list_.find(first);
+  auto it = begin;
+  for (uint16_t seq = first; seq != end; ++seq, ++it) {
+    if (it == nack_list_.end() || it->first != seq) return false;
+  }
+  nack_list_.erase(begin, it);
+  const auto in_run = [first, count](uint16_t seq) {
+    return static_cast<uint16_t>(seq - first) < count;
+  };
+  nack_batch.erase(std::remove_if(nack_batch.begin(), nack_batch.end(), in_run),
+                   nack_batch.end());
+  if (tail_request_ && in_run(tail_request_->sequence)) tail_request_.reset();
+  return true;
 }
 
 void NackRequester::ClearUpTo(uint16_t seq_num) {
@@ -183,8 +196,6 @@ void NackRequester::ClearUpTo(uint16_t seq_num) {
   if (tail_request_ && AheadOrAt(seq_num, tail_request_->sequence))
     tail_request_.reset();
   nack_list_.erase(nack_list_.begin(), nack_list_.upper_bound(seq_num));
-  recovered_list_.erase(recovered_list_.begin(),
-                        recovered_list_.upper_bound(seq_num));
 }
 
 std::optional<Timestamp> NackRequester::FirstMissingTime(
@@ -236,7 +247,7 @@ void NackRequester::UpdateRtt(int64_t rtt_ms) {
 void NackRequester::RecordRepair(Timestamp first_sent, Timestamp now) {
   // Actual delivery time includes queuing and all retries. Keep this
   // independent of the RTT used to schedule retransmissions.
-  if (now <= first_sent || now - first_sent > kRtxLifetime) return;
+  if (now <= first_sent || now - first_sent > RtxLifetime()) return;
   recent_repairs_[next_repair_sample_] = {now, (now - first_sent).ms()};
   next_repair_sample_ = (next_repair_sample_ + 1) % recent_repairs_.size();
 }
@@ -250,6 +261,12 @@ TimeDelta NackRequester::RecentRtt(Timestamp now) const {
       high = std::max(high, sample.delay_ms);
   }
   return TimeDelta::Millis(high);
+}
+
+TimeDelta NackRequester::RtxLifetime() const {
+  // Follow the smoothed RTT (100 ms default before a sample). Paths below
+  // ~140 ms keep the original one-second window.
+  return TimeDelta::Millis(video_recovery::RtxLifetimeMs(rtt_.ms()));
 }
 
 bool NackRequester::HasRecentRtt(Timestamp now) const {
@@ -290,19 +307,21 @@ std::optional<Timestamp> NackRequester::ExpectedRepairTime(
   Timestamp first = Timestamp::MinusInfinity();
   Timestamp last = Timestamp::MinusInfinity();
   if (tail_request_ && tail_request_->sequence == through_sequence &&
-      now >= tail_request_->sent && now - tail_request_->sent < kRtxLifetime) {
-    first = last = tail_request_->sent;
+      now >= tail_request_->last_sent &&
+      now - tail_request_->first_sent < RtxLifetime()) {
+    first = tail_request_->first_sent;
+    last = tail_request_->last_sent;
   }
   const auto end = nack_list_.upper_bound(through_sequence);
   for (auto it = nack_list_.begin(); it != end; ++it) {
     const auto& info = it->second;
     if (!info.first_sent_at_time.IsFinite() || now < info.first_sent_at_time ||
-        now - info.first_sent_at_time >= kRtxLifetime)
+        now - info.first_sent_at_time >= RtxLifetime())
       continue;
     // A speculative request can become a confirmed hole. Its delivery
     // clock still starts at the original request.
     const auto sent = tail_request_ && tail_request_->sequence == it->first
-                          ? tail_request_->sent
+                          ? tail_request_->first_sent
                           : info.first_sent_at_time;
     first = std::max(first, sent);
     last = std::max(last, info.sent_at_time);
@@ -310,10 +329,18 @@ std::optional<Timestamp> NackRequester::ExpectedRepairTime(
   if (!last.IsFinite()) return std::nullopt;
 
   const auto timing = GetRepairTiming(now);
-  const auto eta = std::max(last + timing.exchange,
-                            first + TimeDelta::Millis(timing.p90_ms));
-  // Retries must never keep pushing the decision forward.
-  return std::min(eta, soft_deadline + timing.exchange);
+  auto eta = std::max(last + timing.exchange,
+                      first + TimeDelta::Millis(timing.p90_ms));
+  // A third request on a long route often arrives shortly before the
+  // old soft FIR cap. Let its reply land, but never move the cap again
+  // on later retries. The receiver also enforces the frame's hard limit.
+  auto cap = soft_deadline + timing.exchange;
+  if (rtt_ > TimeDelta::Millis(200) && last > first) {
+    // Allow the sender's pacer to serialize the repair batch.
+    eta += TimeDelta::Millis(20);
+    cap = std::max(cap, first + rtt_ * 3 + TimeDelta::Millis(80));
+  }
+  return std::min(eta, cap);
 }
 
 void NackRequester::AddPacketsToNack(uint16_t seq_num_start,
@@ -334,8 +361,6 @@ void NackRequester::AddPacketsToNack(uint16_t seq_num_start,
   const auto now = clock_->CurrentTime();
   const auto delay = SendNackDelay(now);
   for (uint16_t seq_num = seq_num_start; seq_num != seq_num_end; ++seq_num) {
-    // Do not send nack for packets that are already recovered by FEC or RTX
-    if (recovered_list_.find(seq_num) != recovered_list_.end()) continue;
     nack_list_.insert_or_assign(
         seq_num, NackInfo(seq_num, seq_num + WaitNumberOfPackets(0.5), now, delay));
   }
@@ -397,6 +422,15 @@ Timestamp NackRequester::RetryAt(const NackInfo& info, Timestamp now,
                              : TimeDelta::Zero();
       interval = std::max(interval + slack, wait);
     }
+    if (info.retries == 3 && has_rtt_sample_ && rtt_ > TimeDelta::Millis(200)) {
+      // When the hard limit saturates, shorten only the 2x backoff.
+      // Reserve a return trip and processing time, respecting the RTT floor.
+      const auto deadline = info.created_at_time + TimeDelta::Millis(
+          video_recovery::HardFrameRecoveryDeadlineMs(rtt_.ms()));
+      const auto available = deadline - info.sent_at_time - retry_rtt -
+                             TimeDelta::Millis(20);
+      interval = std::clamp(available, retry_rtt, interval);
+    }
     // Preserve the first four fast repair opportunities. During a long
     // keyframe, repeated requests for an unrecoverable prefix can otherwise
     // occupy the feedback path for the entire assembly window.
@@ -405,7 +439,7 @@ Timestamp NackRequester::RetryAt(const NackInfo& info, Timestamp now,
     at = std::max(at, info.sent_at_time + interval);
   }
   // Keep the gap visible to frame assembly even after retries stop.
-  if (std::max(at, now) >= info.created_at_time + kRtxLifetime)
+  if (std::max(at, now) >= info.created_at_time + RtxLifetime())
     return Timestamp::PlusInfinity();
   return at;
 }

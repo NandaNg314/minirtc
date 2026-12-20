@@ -25,12 +25,17 @@ VideoChannelReceive::~VideoChannelReceive() {}
 
 void VideoChannelReceive::Initialize(rtp::PAYLOAD_TYPE payload_type,
                                      rtp::PAYLOAD_TYPE rtx_pt,
-                                     std::shared_ptr<VideoFeedback> feedback) {
+                                     std::shared_ptr<VideoFeedback> feedback,
+                                     std::shared_ptr<VideoPlayoutControl> playout,
+                                     bool discardable_hint) {
   rtp_video_receiver_ =
       std::make_unique<RtpVideoReceiver>(clock_, ice_io_statistics_, std::move(feedback));
   rtp_video_receiver_->SetLogContext(channel_name_);
   rtp_video_receiver_->SetMediaConfig(ssrc_, rtx_ssrc_, payload_type, rtx_pt);
-  rtp_video_receiver_->SetFecEnabled(fec_enabled_);
+  rtp_video_receiver_->SetFecEnabled(fec_enabled_, fec_span_enabled_,
+                                     fec_interleave_enabled_);
+  rtp_video_receiver_->SetDiscardableFrameHint(discardable_hint);
+  rtp_video_receiver_->SetPlayoutControl(std::move(playout));
   rtp_video_receiver_->SetAbsoluteSendTimeExtensionId(
       abs_send_time_ext_id_);
   rtp_video_receiver_->SetOnReceiveCompleteFrame(
@@ -79,6 +84,12 @@ void VideoChannelReceive::Destroy() {
 }
 
 int VideoChannelReceive::OnReceiveRtpPacket(const char* data, size_t size) {
+  if (!clock_) return -1;
+  return OnVideoPacket(data, size, webrtc::Timestamp::Micros(clock_->CurrentTimeUs()));
+}
+
+int VideoChannelReceive::OnVideoPacket(const char* data, size_t size,
+                                       webrtc::Timestamp arrival) {
   if (rtp_video_receiver_) {
     if (size < kFixedHeaderSize) {
       LOG_ERROR("Received RTP packet is too small, size={}", size);
@@ -88,7 +99,7 @@ int VideoChannelReceive::OnReceiveRtpPacket(const char* data, size_t size) {
     if (!rtp_packet.Build((uint8_t*)data, (uint32_t)size)) {
       return -1;
     }
-    rtp_video_receiver_->InsertRtpPacket(rtp_packet);
+    rtp_video_receiver_->InsertRtpPacket(rtp_packet, arrival);
   }
 
   return 0;

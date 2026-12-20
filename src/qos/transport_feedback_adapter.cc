@@ -120,6 +120,8 @@ int64_t TransportFeedbackAdapter::AddPacket(const RtpPacketToSend& packet_to_sen
   feedback.sent.pacing_info = pacing_info;
   feedback.ssrc = packet_to_send.Ssrc();
   feedback.rtp_sequence_number = packet_to_send.SequenceNumber();
+  if (packet_to_send.packet_type() == RtpPacketMediaType::kVideo)
+    feedback.video_transport_sequence = packet_to_send.transport_sequence_number();
 
   while (!history_.empty() &&
          creation_time - history_.begin()->second.creation_time >
@@ -149,9 +151,11 @@ int64_t TransportFeedbackAdapter::AddPacket(const RtpPacketToSend& packet_to_sen
     kind = FecPacketKind::kRepair;
   else if (packet_to_send.packet_type() == RtpPacketMediaType::kRetransmission)
     kind = FecPacketKind::kRtx;
+  // The per-stream feedback windows use SystemClock::CurrentTimeMs(),
+  // which truncates. Timestamp::ms() can put a sample 1 ms in the future.
   fec_feedback_.Register(feedback.sent.sequence_number, feedback.ssrc, kind,
                          packet_to_send.size() + overhead_bytes,
-                         packet_to_send.payload_size(), creation_time.ms());
+                         packet_to_send.payload_size(), creation_time.us() / 1000);
   return feedback.sent.sequence_number;
 }
 
@@ -218,7 +222,7 @@ std::optional<SentPacket> TransportFeedbackAdapter::ProcessSentPacket(
 std::optional<TransportPacketsFeedback>
 TransportFeedbackAdapter::ProcessCongestionControlFeedback(
     const rtcp::CongestionControlFeedback& feedback,
-    Timestamp feedback_receive_time) {
+    Timestamp feedback_receive_time, VideoAcks* video_acks) {
   PruneRecentlyAcknowledgedPackets(feedback_receive_time);
   if (feedback.packets().empty()) {
     LOG_DEBUG("Empty congestion control feedback packet received.");
@@ -270,15 +274,28 @@ TransportFeedbackAdapter::ProcessCongestionControlFeedback(
     }
     if (!received && packet_feedback->reported_lost) continue;
     fec_feedback_.Feedback(packet_feedback->sent.sequence_number, received,
-                            feedback_receive_time.ms());
+                            feedback_receive_time.us() / 1000);
     PacketResult result;
     result.sent_packet = packet_feedback->sent;
     result.previously_reported_lost = packet_feedback->reported_lost;
     if (received) {
-      result.receive_time = packet_info.arrival_time_offset.IsFinite()
-                                ? report_offset - packet_info.arrival_time_offset
-                                : Timestamp::MinusInfinity();
-      result.arrival_time_offset = packet_info.arrival_time_offset;
+      if (video_acks && packet_feedback->video_transport_sequence) {
+        (*video_acks)[key.ssrc].push_back(
+            {key.rtp_sequence_number, *packet_feedback->video_transport_sequence});
+      }
+      // Keep the ACK even when its timestamp is unusable. An invalid ATO
+      // must not enter delay, throughput or probe samples. Fragments can
+      // share a report timestamp and reordered reports have no interval.
+      const auto ato = packet_info.arrival_time_offset;
+      const auto elapsed = feedback_receive_time - packet_feedback->sent.send_time;
+      const bool valid = ato.IsFinite() && ato >= TimeDelta::Zero() &&
+                         elapsed >= TimeDelta::Zero() &&
+                         ato <= elapsed + TimeDelta::Millis(2) &&
+                         (feedback_delta <= TimeDelta::Zero() ||
+                          ato <= feedback_delta + TimeDelta::Millis(10));
+      result.receive_time = valid ? report_offset - std::min(ato, elapsed)
+                                  : Timestamp::MinusInfinity();
+      result.arrival_time_offset = valid ? ato : TimeDelta::MinusInfinity();
       has_received_packet = true;
       supports_ecn &= packet_info.ecn != EcnMarking::kNotEct;
     }

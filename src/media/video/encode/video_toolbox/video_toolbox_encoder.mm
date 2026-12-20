@@ -47,6 +47,8 @@ class VideoToolboxEncoder::Impl {
   int SetPrioritizeEncodingSpeedOverQuality(bool prioritize_speed);
   int GetResolution(int* width, int* height);
   std::string GetEncoderName() const {
+    if (temporal_layers_active_.load())
+      return hevc_ ? "VideoToolbox (H.265 L1T2)" : "VideoToolbox (H.264 L1T2)";
     return hevc_ ? "VideoToolbox (H.265)" : "VideoToolbox (H.264)";
   }
 
@@ -99,6 +101,8 @@ class VideoToolboxEncoder::Impl {
   int seq_ = 0;
   bool prioritize_encoding_speed_ = false;
   bool low_latency_active_ = false;
+  bool request_temporal_layers_ = false;
+  std::atomic<bool> temporal_layers_active_{false};
   bool limit_desktop_refresh_ = false;
   std::atomic<size_t> last_keyframe_bytes_{0};
   std::atomic<size_t> last_delta_bytes_{0};
@@ -195,6 +199,7 @@ VideoToolboxEncoder::Impl::~Impl() {
 
 int VideoToolboxEncoder::Impl::Init(const MediaCodecConfig& config) {
   lock_guard<mutex> guard(lock_);
+  request_temporal_layers_ = config.scalability_mode == ScalabilityMode::kL1T2;
   limit_desktop_refresh_ = hevc_ && config.UseDesktopRealtimeRateControl() &&
       config.video_degradation_preference ==
           MiniRtcVideoDegradationPreferenceMaintainResolution;
@@ -385,6 +390,21 @@ int VideoToolboxEncoder::Impl::TryCompressionSession(
                        maxFrameDelayCountRef);
   CFRelease(maxFrameDelayCountRef);
 
+  bool temporal_layers = false;
+#if TARGET_OS_OSX && __MAC_OS_X_VERSION_MAX_ALLOWED >= 110300
+  if (@available(macOS 11.3, *)) {
+    if (low_latency && request_temporal_layers_) {
+      const float fraction = 0.5f;
+      CFNumberRef value = CFNumberCreate(nullptr, kCFNumberFloatType, &fraction);
+      if (value) {
+        temporal_layers = VTSessionSetProperty(
+            new_session, kVTCompressionPropertyKey_BaseLayerFrameRateFraction,
+            value) == noErr;
+        CFRelease(value);
+      }
+    }
+  }
+#endif
   bool applied_aq = false;
 #if TARGET_OS_OSX && __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
   if (@available(macOS 15.0, *)) {
@@ -411,6 +431,7 @@ int VideoToolboxEncoder::Impl::TryCompressionSession(
   }
 
   low_latency_active_ = low_latency;
+  temporal_layers_active_.store(temporal_layers);
   expected_fps_applied_ = fps_applied;
   speed_priority_supported_.store(speed_priority_supported);
   *session_out = new_session;
@@ -754,6 +775,10 @@ int VideoToolboxEncoder::Impl::Encode(const RawFrame& raw_frame,
   const int keyframe_interval = std::max(1, keyframe_interval_);
   const bool refresh = !recovering && !resized && seq_ > 0 &&
       (force_idr_.load() || seq_ % keyframe_interval == 0);
+  if (raw_frame.IsDetailRepeat() && (recovering || resized || refresh)) {
+    CFRelease(pixel_buffer);
+    return 0;
+  }
   const bool narrow = limit_desktop_refresh_ && low_latency_active_ &&
       average_bitrate_ > 0 && 8LL * average_bitrate_ < 5LL * width_ * height_;
   const bool costly = refresh && narrow &&
@@ -806,7 +831,10 @@ int VideoToolboxEncoder::Impl::Encode(const RawFrame& raw_frame,
     frame_options = CFDictionaryCreateMutable(nullptr, 2, &kCFTypeDictionaryKeyCallBacks,
                                              &kCFTypeDictionaryValueCallBacks);
     if (frame_options && frame_qp_option_) {
-      const int qp = NextFrameQp(force_keyframe);
+      // Give the optional delta a small quality boost without changing
+      // the motion controller or switching the session into BaseFrameQP.
+      const int target = NextFrameQp(force_keyframe);
+      const int qp = raw_frame.IsDetailRepeat() ? std::max(14, target - 2) : target;
       CFNumberRef value = CFNumberCreate(nullptr, kCFNumberIntType, &qp);
       if (value) {
         CFDictionarySetValue(frame_options, frame_qp_option_, value);
@@ -841,8 +869,9 @@ int VideoToolboxEncoder::Impl::Encode(const RawFrame& raw_frame,
   // Hardware without per-frame control can still bound just this IDR.
   const bool limited = costly && force_keyframe && !frame_qp_option_ &&
       low_latency_active_ && SetMinimumFrameQP(session_, RefreshQp()) == noErr;
+  const CMTime duration = raw_frame.IsDetailRepeat() ? CMTimeMake(1, 15) : kCMTimeInvalid;
   OSStatus status = VTCompressionSessionEncodeFrame(
-      session_, pixel_buffer, pts, kCMTimeInvalid, frame_options,
+      session_, pixel_buffer, pts, duration, frame_options,
       frame_callback, nullptr);
   if (limited) {
     // Restore the full QP range for subsequent deltas. The initial
@@ -1146,6 +1175,12 @@ void VideoToolboxEncoder::Impl::HandleEncodedSampleBuffer(
   EncodedFrame frame(annexBData.data(), annexBData.size());
   frame.SetFrameType(isKeyframe ? VideoFrameType::kVideoFrameKey
                                 : VideoFrameType::kVideoFrameDelta);
+  if (temporal_layers_active_.load()) {
+    // An absent dependency attachment means unknown, so keep that sample.
+    const bool disposable = !isKeyframe && CFDictionaryGetValue(
+        dict, kCMSampleAttachmentKey_IsDependedOnByOthers) == kCFBooleanFalse;
+    frame.SetLayers({ScalabilityMode::kL1T2, 0, disposable ? 1 : 0});
+  }
   const CMVideoDimensions dimensions = CMVideoFormatDescriptionGetDimensions(formatDesc);
   frame.SetEncodedWidth(dimensions.width);
   frame.SetEncodedHeight(dimensions.height);

@@ -32,9 +32,13 @@ class VideoChannelReceive : public MediaChannel {
     Initialize(payload_type, rtp::VideoRtxPayloadType(payload_type));
   }
   void Initialize(rtp::PAYLOAD_TYPE payload_type, rtp::PAYLOAD_TYPE rtx_pt,
-                  std::shared_ptr<VideoFeedback> feedback = nullptr);
+                  std::shared_ptr<VideoFeedback> feedback = nullptr,
+                  std::shared_ptr<VideoPlayoutControl> playout = nullptr,
+                  bool discardable_hint = false);
   std::function<int(const char*, size_t)> RtcpSendFunction() const;
   void SetFecEnabled(bool enabled) override { fec_enabled_ = enabled; }
+  void SetFecSpanEnabled(bool enabled) { fec_span_enabled_ = enabled; }
+  void SetFecInterleaveEnabled(bool enabled) { fec_interleave_enabled_ = enabled; }
   void SetTransportOverhead(size_t bytes) {
     if (rtp_video_receiver_) rtp_video_receiver_->SetTransportOverhead(bytes);
   }
@@ -44,6 +48,7 @@ class VideoChannelReceive : public MediaChannel {
       std::optional<uint8_t> extension_id) override;
 
   int OnReceiveRtpPacket(const char *data, size_t size) override;
+  int OnVideoPacket(const char *data, size_t size, webrtc::Timestamp arrival);
 
   bool RequestRefreshFrame() {
     return rtp_video_receiver_ && rtp_video_receiver_->RequestRefreshFrame();
@@ -56,6 +61,9 @@ class VideoChannelReceive : public MediaChannel {
 
   /// Returns false while the decode consumer is behind; completed frames stay
   /// queued in that case. Settable before or after Initialize().
+  void NotifyDecoderReady() {
+    if (rtp_video_receiver_) rtp_video_receiver_->NotifyDecoderReady();
+  }
   void SetFrameAdmissionFunc(std::function<bool(bool is_keyframe)> frame_admission);
 
   void OnSenderReport(const SenderReport &sender_report) override {
@@ -68,6 +76,8 @@ class VideoChannelReceive : public MediaChannel {
   std::string channel_name_;
   uint32_t ssrc_ = 0;
   bool fec_enabled_ = false;
+  bool fec_span_enabled_ = false;
+  bool fec_interleave_enabled_ = false;
   uint32_t rtx_ssrc_ = 0;
   std::shared_ptr<IceAgent> ice_agent_ = nullptr;
   std::shared_ptr<IOStatistics> ice_io_statistics_ = nullptr;

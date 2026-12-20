@@ -76,6 +76,7 @@ class LossBasedBweV2 {
                                DataRate delay_based_estimate, bool in_alr,
                                bool uncongested = false);
   void OnCleanAlrFeedback(std::optional<DataRate> validated_probe);
+  bool CanRecheckLossLimit() const;
 
  private:
   struct ChannelParameters {
@@ -133,6 +134,8 @@ class LossBasedBweV2 {
   };
 
   struct Observation {
+    int low_delay_reports = 0;
+    int reports = 0;
     bool IsInitialized() const { return id != -1; }
 
     int num_packets = 0;
@@ -147,6 +150,8 @@ class LossBasedBweV2 {
   };
 
   struct PartialObservation {
+    int low_delay_reports = 0;
+    int reports = 0;
     bool uncongested = true;
     int num_packets = 0;
     std::unordered_map<int64_t, DataSize> lost_packets;
@@ -167,6 +172,7 @@ class LossBasedBweV2 {
   // Returns `0.0` if not enough loss statistics have been received.
   void UpdateAverageReportedLossRatio();
   double EstimateRandomLossAllowance() const;
+  bool HasLowDelayLossWindow(bool dispersed) const;
   double CalculateAverageReportedPacketLossRatio() const;
   // Calculates the average loss ratio over the last `observation_window_size`
   // observations but skips the observation with min and max loss ratio in order
