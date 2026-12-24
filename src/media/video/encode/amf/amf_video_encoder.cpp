@@ -430,6 +430,23 @@ class AmfVideoEncoder final : public MediaCodec {
       if (config_.av1_level.number && !SetProperty(component, AMF_VIDEO_ENCODER_AV1_LEVEL,
                                                  amf_int64(config_.av1_level.Index()))) return false;
     }
+    if (codec_ == VideoCodecType::H265 &&
+        config_.video_content_type == MiniRtcVideoContentTypeScreenContent) {
+      // Best-effort screen text sharpening; property rejection must not block Init.
+      SetProperty(component, AMF_VIDEO_ENCODER_HEVC_QUALITY_PRESET,
+                  amf_int64(AMF_VIDEO_ENCODER_HEVC_QUALITY_PRESET_BALANCED));
+      SetProperty(component, AMF_VIDEO_ENCODER_HEVC_MIN_QP_I, amf_int64(12));
+      SetProperty(component, AMF_VIDEO_ENCODER_HEVC_MIN_QP_P, amf_int64(14));
+    }
+    if (codec_ == VideoCodecType::AV1 &&
+        config_.video_content_type == MiniRtcVideoContentTypeScreenContent) {
+      SetProperty(component, AMF_VIDEO_ENCODER_AV1_QUALITY_PRESET,
+                  amf_int64(AMF_VIDEO_ENCODER_AV1_QUALITY_PRESET_BALANCED));
+      SetProperty(component, AMF_VIDEO_ENCODER_AV1_SCREEN_CONTENT_TOOLS, true);
+      SetProperty(component, AMF_VIDEO_ENCODER_AV1_PALETTE_MODE, true);
+      SetProperty(component, AMF_VIDEO_ENCODER_AV1_MIN_Q_INDEX_INTRA, amf_int64(20));
+      SetProperty(component, AMF_VIDEO_ENCODER_AV1_MIN_Q_INDEX_INTER, amf_int64(24));
+    }
     result = component->Init(amf::AMF_SURFACE_NV12, width, height);
     if (result != AMF_OK) {
       LOG_WARN("{} rejected {}x{} (AMF status {})", properties_.name,

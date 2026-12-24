@@ -230,6 +230,13 @@ std::unique_ptr<MediaCodec> VideoEncoderFactory::CreateWindowsFallbackEncoder(
     return nullptr;
 #endif
   }
+  // Prefer AMF hardware AV1 before falling back to CPU software encoding.
+  if (codec_type == VideoCodecType::AV1) {
+#if defined(MINIRTC_USE_AMF)
+    if (auto amf = CreateAmfVideoEncoder(clock, codec_type, nullptr, config))
+      return amf;
+#endif
+  }
   // For CPU H.264 and AV1, WmfVideoEncoder tries AMF both during Init and
   // after a running MFT fails, keeping a software fallback for AMF failures.
   return TryInitEncoder(CreateVideoEncoder(clock, false, codec_type), config);
