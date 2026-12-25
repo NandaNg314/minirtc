@@ -238,19 +238,32 @@ AndroidSurface::~AndroidSurface() {
   window = nullptr;
   if (local_window) ANativeWindow_release(local_window);
   Env env;
-  if (!env.Ok()) return;
+  auto* e = env.e;
+  if (!e) {
+    surface_ = nullptr;
+    texture_ = nullptr;
+    return;
+  }
+  const bool can_call_java = env.Ok();
+  // Ok() returns early without clearing exceptions when PushLocalFrame failed,
+  // so always clear a pending exception before touching JNI again.
+  if (!can_call_java && e->ExceptionCheck()) e->ExceptionClear();
   for (auto object : {surface_, texture_}) {
     if (!object) continue;
-    auto cls = env.e->GetObjectClass(object);
-    if (cls && env.Ok()) {
-      auto release = env.e->GetMethodID(cls, "release", "()V");
-      if (release && env.Ok()) env.e->CallVoidMethod(object, release);
-      env.Ok();
-      env.e->DeleteLocalRef(cls);
-    } else {
-      env.Ok();
+    if (can_call_java) {
+      auto cls = e->GetObjectClass(object);
+      if (cls && env.Ok()) {
+        auto release = e->GetMethodID(cls, "release", "()V");
+        if (release && env.Ok()) e->CallVoidMethod(object, release);
+        env.Ok();
+        e->DeleteLocalRef(cls);
+      } else {
+        env.Ok();
+      }
     }
-    env.e->DeleteGlobalRef(object);
+    e->DeleteGlobalRef(object);
   }
+  surface_ = nullptr;
+  texture_ = nullptr;
 }
 }  // namespace minirtc

@@ -393,6 +393,44 @@ std::function<void()> DrainOne(const std::shared_ptr<AndroidCodecState>& state,
 }
 }  // namespace
 
+namespace {
+// Stops a codec state that has already been detached from state_. Never hold
+// AndroidMediaCodec::mutex_ across this call: MediaCodec teardown and Java
+// Surface.release() can block or re-enter codec callbacks.
+void StopDetachedCodecState(std::shared_ptr<AndroidCodecState> old,
+                            VideoCodecType type, std::mutex& mutex,
+                            bool& prefer_buffer_output) {
+  if (!old) return;
+  old->Stop();
+  // Stop invalidates all retained tokens under the codec lock. Remember a
+  // rejected display Surface across keyframe recovery for this decoder only.
+  if (type == VideoCodecType::H265 && old->surface_rejected) {
+    std::lock_guard<std::mutex> lock(mutex);
+    prefer_buffer_output = true;
+    LOG_WARN("MediaCodec [{}] rejected display Surface, trying HEVC buffer output",
+             old->name);
+  }
+}
+
+// Caller holds `lock` on `mutex`. Detaches state_ and tears it down with
+// `mutex` unlocked so Configure() callers never block while holding mutex_.
+void StopCodecLocked(std::unique_lock<std::mutex>& lock,
+                     std::shared_ptr<AndroidCodecState>& state,
+                     VideoCodecType type, std::mutex& mutex,
+                     bool& prefer_buffer_output) {
+  auto old = std::move(state);
+  if (!old) return;
+  lock.unlock();
+  try {
+    StopDetachedCodecState(std::move(old), type, mutex, prefer_buffer_output);
+  } catch (...) {
+    lock.lock();
+    throw;
+  }
+  lock.lock();
+}
+}  // namespace
+
 AndroidMediaCodec::AndroidMediaCodec(std::shared_ptr<SystemClock> clock,
                                      VideoCodecType type, Mode mode,
                                      bool native_output)
@@ -410,20 +448,22 @@ AndroidMediaCodec::~AndroidMediaCodec() {
   StopCodec();
 }
 void AndroidMediaCodec::StopCodec() {
-  if (!state_) return;
-  state_->Stop();
-  // Stop invalidates all retained tokens under the codec lock. Remember a
-  // rejected display Surface across keyframe recovery for this decoder only.
-  if (type_ == VideoCodecType::H265 && state_->surface_rejected) {
-    prefer_buffer_output_ = true;
-    LOG_WARN("MediaCodec [{}] rejected display Surface, trying HEVC buffer output",
-             state_->name);
+  // Caller must not hold mutex_: detach under the lock, then run the blocking
+  // codec/Surface teardown after unlocking.
+  std::shared_ptr<AndroidCodecState> old;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    old = std::move(state_);
   }
-  state_.reset();
+  StopDetachedCodecState(std::move(old), type_, mutex_, prefer_buffer_output_);
 }
 void AndroidMediaCodec::Stop() {
-  std::lock_guard<std::mutex> lock(mutex_);
-  StopCodec();
+  std::shared_ptr<AndroidCodecState> old;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    old = std::move(state_);
+  }
+  StopDetachedCodecState(std::move(old), type_, mutex_, prefer_buffer_output_);
 }
 bool AndroidMediaCodec::IsValidSize(int w, int h) {
   return w > 0 && h > 0 && w <= 8192 && h <= 8192 && !(w & 1) && !(h & 1) &&
@@ -437,19 +477,25 @@ int AndroidMediaCodec::InitDecoder() {
   return 0;
 }
 int AndroidMediaCodec::InitEncoder(const MediaCodecConfig& config) {
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::unique_lock<std::mutex> lock(mutex_);
   if (!encoder_) return -1;
   config_ = config;
   config_.init_bitrate =
       ClampEncoderTargetBitrate(config.init_bitrate, config.max_bitrate);
-  if ((!state_ || width_ != config.init_width || height_ != config.init_height) &&
-      !Configure(config.init_width, config.init_height)) return -1;
+  while (!state_ || width_ != config.init_width || height_ != config.init_height) {
+    if (!state_) {
+      if (!Configure(config.init_width, config.init_height)) return -1;
+      break;
+    }
+    StopCodecLocked(lock, state_, type_, mutex_, prefer_buffer_output_);
+  }
   if (!drain_thread_.joinable())
     drain_thread_ = std::thread(&AndroidMediaCodec::DrainLoop, this);
   return 0;
 }
 bool AndroidMediaCodec::Configure(int w, int h) {
-  StopCodec();
+  // Caller holds mutex_ and has already detached/stopped any previous state
+  // via StopCodecLocked(); never run state_->Stop() under mutex_ here.
   width_ = w;
   height_ = h;
   if (!AndroidMediaCodec::IsValidSize(w, h)) return false;
@@ -571,11 +617,25 @@ void AndroidMediaCodec::DrainLoop() {
       }
       bool output = false;
       if (state) {
-        for (int i = 0; i < 32; ++i) {
-          auto callback = DrainOne(state, clock_);
-          if (!callback) break;
-          output = true;
-          callback();
+        try {
+          for (int i = 0; i < 32; ++i) {
+            auto callback = DrainOne(state, clock_);
+            if (!callback) break;
+            output = true;
+            callback();
+          }
+        } catch (...) {
+          // One bad round must not kill the drain thread: future Configure()
+          // calls rely on this loop to consume output. Mark only this codec
+          // state failed and keep looping so a later reconfigure can recover.
+          {
+            std::lock_guard<std::mutex> codec_lock(state->mutex);
+            state->failed = true;
+          }
+          try {
+            LOG_ERROR("MediaCodec drain exception; marking codec state failed");
+          } catch (...) {
+          }
         }
       }
       std::unique_lock<std::mutex> lock(mutex_);
@@ -602,6 +662,7 @@ void AndroidMediaCodec::DrainLoop() {
   } catch (...) {
     {
       std::lock_guard<std::mutex> lock(mutex_);
+      stopping_ = true;
       if (state_) {
         std::lock_guard<std::mutex> codec_lock(state_->mutex);
         state_->failed = true;
@@ -616,7 +677,7 @@ void AndroidMediaCodec::DrainLoop() {
 
 AndroidMediaCodec::Result AndroidMediaCodec::Encode(
     const RawFrame& frame, std::function<int(const EncodedFrame&)> callback) {
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::unique_lock<std::mutex> lock(mutex_);
   if (!encoder_ || !IsValidSize(frame.Width(), frame.Height()))
     return Result::InvalidInput;
   // A detail repeat must not reconfigure the codec or wait behind
@@ -624,10 +685,13 @@ AndroidMediaCodec::Result AndroidMediaCodec::Encode(
   if (frame.IsDetailRepeat() &&
       (!state_ || width_ != int(frame.Width()) || height_ != int(frame.Height())))
     return Result::Ok;
-  if ((!state_ || width_ != int(frame.Width()) ||
-       height_ != int(frame.Height())) &&
-      !Configure(frame.Width(), frame.Height())) {
-    return Result::ConfigureFailed;
+  while (!state_ || width_ != int(frame.Width()) ||
+         height_ != int(frame.Height())) {
+    if (!state_) {
+      if (!Configure(frame.Width(), frame.Height())) return Result::ConfigureFailed;
+      break;
+    }
+    StopCodecLocked(lock, state_, type_, mutex_, prefer_buffer_output_);
   }
   bool success = false;
   {
@@ -692,7 +756,7 @@ AndroidMediaCodec::Result AndroidMediaCodec::Encode(
 AndroidMediaCodec::Result AndroidMediaCodec::Decode(
     const ReceivedFrame& frame,
     std::function<void(const DecodedFrame*)> callback) {
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::unique_lock<std::mutex> lock(mutex_);
   if (encoder_ || !frame.Buffer() || !frame.Size() ||
       frame.Size() > 8 * 1024 * 1024)
     return Result::InvalidInput;
@@ -726,8 +790,13 @@ AndroidMediaCodec::Result AndroidMediaCodec::Decode(
     }
   }
   if (!IsValidSize(w, h)) return Result::NeedKeyFrame;
-  if ((reconfigure || !state_ || width_ != w || height_ != h) && !Configure(w, h)) {
-    return Result::ConfigureFailed;
+  while (reconfigure || !state_ || width_ != w || height_ != h) {
+    if (!state_) {
+      if (!Configure(w, h)) return Result::ConfigureFailed;
+      break;
+    }
+    StopCodecLocked(lock, state_, type_, mutex_, prefer_buffer_output_);
+    reconfigure = false;
   }
   bool success = false;
   {
