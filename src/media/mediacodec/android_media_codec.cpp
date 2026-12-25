@@ -11,6 +11,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstring>
+#include <exception>
 #include <map>
 
 #include "android_codec_support.h"
@@ -85,17 +86,29 @@ struct AndroidCodecState {
     return !encoder && type == VideoCodecType::H265;
   }
   void Stop() {
-    std::lock_guard<std::mutex> lock(mutex);
-    if (codec) {
-      if (started) AMediaCodec_stop(codec);
-      AMediaCodec_delete(codec);
+    AMediaCodec* local_codec = nullptr;
+    ANativeWindow* local_output_window = nullptr;
+    std::unique_ptr<AndroidSurface> local_placeholder;
+    bool local_started = false;
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      local_codec = codec;
       codec = nullptr;
+      local_started = started;
+      started = false;
+      local_output_window = output_window;
+      output_window = nullptr;
+      local_placeholder = std::move(placeholder);
+      pending.clear();
     }
-    started = false;
-    pending.clear();
-    if (output_window) ANativeWindow_release(output_window);
-    output_window = nullptr;
-    placeholder.reset();
+    // Never call Java Surface.release() (via ~AndroidSurface) while holding
+    // mutex: it can block/ANR or re-enter codec callbacks.
+    if (local_codec) {
+      if (local_started) AMediaCodec_stop(local_codec);
+      AMediaCodec_delete(local_codec);
+    }
+    if (local_output_window) ANativeWindow_release(local_output_window);
+    // local_placeholder destructs last, after codec stop/delete.
   }
   ~AndroidCodecState() { Stop(); }
 };
@@ -135,7 +148,15 @@ struct SurfaceBuffer {
     std::lock_guard<std::mutex> lock(state->mutex);
     if (!state->codec || !state->started || state->failed) return -1;
     if (window != state->output_window) {
-      auto* target = window ? window : state->placeholder->window;
+      auto* target =
+          window ? window
+                 : ((state->placeholder && state->placeholder->window)
+                        ? state->placeholder->window
+                        : nullptr);
+      if (!target) {
+        state->failed = true;
+        return -1;
+      }
       if (AMediaCodec_setOutputSurface(state->codec, target) != AMEDIA_OK) {
         state->surface_rejected = window != nullptr;
         state->failed = true;
@@ -538,44 +559,58 @@ bool AndroidMediaCodec::ConfigureCandidate(const AndroidCodecInfo& info, int w, 
 }
 
 void AndroidMediaCodec::DrainLoop() {
-  for (;;) {
-    std::shared_ptr<AndroidCodecState> state;
-    uint64_t sequence;
-    {
+  try {
+    for (;;) {
+      std::shared_ptr<AndroidCodecState> state;
+      uint64_t sequence;
+      {
+        std::unique_lock<std::mutex> lock(mutex_);
+        if (stopping_) return;
+        state = state_;
+        sequence = input_sequence_;
+      }
+      bool output = false;
+      if (state) {
+        for (int i = 0; i < 32; ++i) {
+          auto callback = DrainOne(state, clock_);
+          if (!callback) break;
+          output = true;
+          callback();
+        }
+      }
       std::unique_lock<std::mutex> lock(mutex_);
       if (stopping_) return;
-      state = state_;
-      sequence = input_sequence_;
+      // Input arrival wakes this immediately. Drain even without another input
+      // so the last frame is delivered when a remote desktop becomes idle.
+      bool pending = false;
+      if (state_) {
+        std::lock_guard<std::mutex> codec_lock(state_->mutex);
+        pending = !state_->failed && !state_->pending.empty();
+        // Stop polling an idle reorder queue without losing its references.
+        // The next successful input wakes this thread immediately.
+        if (pending && state_->MayReorderPictures() &&
+            clock_->CurrentTimeUs() - state_->pending.rbegin()->second.submitted >
+                kOutputTimeoutUs)
+          pending = false;
+      }
+      auto changed = [&] { return stopping_ || sequence != input_sequence_; };
+      if (pending)
+        wake_.wait_for(lock, std::chrono::milliseconds(output ? 1 : 3), changed);
+      else
+        wake_.wait(lock, changed);
     }
-    bool output = false;
-    if (state) {
-      for (int i = 0; i < 32; ++i) {
-        auto callback = DrainOne(state, clock_);
-        if (!callback) break;
-        output = true;
-        callback();
+  } catch (...) {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (state_) {
+        std::lock_guard<std::mutex> codec_lock(state_->mutex);
+        state_->failed = true;
       }
     }
-    std::unique_lock<std::mutex> lock(mutex_);
-    if (stopping_) return;
-    // Input arrival wakes this immediately. Drain even without another input
-    // so the last frame is delivered when a remote desktop becomes idle.
-    bool pending = false;
-    if (state_) {
-      std::lock_guard<std::mutex> codec_lock(state_->mutex);
-      pending = !state_->failed && !state_->pending.empty();
-      // Stop polling an idle reorder queue without losing its references.
-      // The next successful input wakes this thread immediately.
-      if (pending && state_->MayReorderPictures() &&
-          clock_->CurrentTimeUs() - state_->pending.rbegin()->second.submitted >
-              kOutputTimeoutUs)
-        pending = false;
+    try {
+      LOG_ERROR("MediaCodec drain loop aborted by exception");
+    } catch (...) {
     }
-    auto changed = [&] { return stopping_ || sequence != input_sequence_; };
-    if (pending)
-      wake_.wait_for(lock, std::chrono::milliseconds(output ? 1 : 3), changed);
-    else
-      wake_.wait(lock, changed);
   }
 }
 

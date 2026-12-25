@@ -220,7 +220,7 @@ AndroidSurface::AndroidSurface() {
   auto* e = env.e;
   auto tc = e->FindClass("android/graphics/SurfaceTexture");
   auto sc = e->FindClass("android/view/Surface");
-  if (!env.Ok()) return;
+  if (!env.Ok() || !tc || !sc) return;
   auto ctor = e->GetMethodID(tc, "<init>", "(Z)V");
   auto surface_ctor =
       e->GetMethodID(sc, "<init>", "(Landroid/graphics/SurfaceTexture;)V");
@@ -234,15 +234,22 @@ AndroidSurface::AndroidSurface() {
   window = ANativeWindow_fromSurface(e, surface);
 }
 AndroidSurface::~AndroidSurface() {
-  if (window) ANativeWindow_release(window);
+  auto* local_window = window;
+  window = nullptr;
+  if (local_window) ANativeWindow_release(local_window);
   Env env;
   if (!env.Ok()) return;
   for (auto object : {surface_, texture_}) {
     if (!object) continue;
     auto cls = env.e->GetObjectClass(object);
-    auto release = env.e->GetMethodID(cls, "release", "()V");
-    if (release) env.e->CallVoidMethod(object, release);
-    env.Ok();
+    if (cls && env.Ok()) {
+      auto release = env.e->GetMethodID(cls, "release", "()V");
+      if (release && env.Ok()) env.e->CallVoidMethod(object, release);
+      env.Ok();
+      env.e->DeleteLocalRef(cls);
+    } else {
+      env.Ok();
+    }
     env.e->DeleteGlobalRef(object);
   }
 }
