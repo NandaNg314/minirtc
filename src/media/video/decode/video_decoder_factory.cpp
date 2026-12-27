@@ -10,9 +10,7 @@
 #if defined(_WIN32) || defined(_WIN64)
 #include "wmf/d3d11_video_decoder.h"
 #endif
-#if !defined(MINIRTC_IOS)
 #include "openh264/openh264_decoder.h"
-#endif
 
 #if defined(__APPLE__)
 #include <CoreMedia/CoreMedia.h>
@@ -114,12 +112,15 @@ std::unique_ptr<MediaCodec> VideoDecoderFactory::CreateVideoDecoder(
   }
 
 #if defined(MINIRTC_IOS)
-  // Simulator VideoToolbox can decode in software without hardware support.
+  if (!hardware_acceleration) {
+    LOG_INFO("Hardware H.264 decoding is disabled on iOS; using OpenH264");
+    return std::make_unique<OpenH264Decoder>(clock, native_video_output);
+  }
 #if !TARGET_OS_SIMULATOR
-  if (!hardware_acceleration ||
-      !CheckIsHardwareAccelerationSupported(VideoCodecType::H264)) {
-    LOG_ERROR("VideoToolbox H.264 decoding is unavailable or disabled on iOS");
-    return nullptr;
+  if (!CheckIsHardwareAccelerationSupported(VideoCodecType::H264)) {
+    LOG_WARN(
+        "VideoToolbox hardware H.264 decoding is unavailable on iOS; "
+        "attempting VideoToolbox software decode with OpenH264 fallback");
   }
 #endif
   return std::make_unique<VideoToolboxDecoder>(clock, native_video_output);
@@ -187,12 +188,10 @@ std::unique_ptr<MediaCodec> VideoDecoderFactory::CreateInitializedVideoDecoder(
   if (decoder) return decoder;
   if (hardware_acceleration && codec_type == VideoCodecType::AV1)
     return TryInitDecoder(std::make_unique<Dav1dAv1Decoder>(clock, native_video_output));
-#if !defined(MINIRTC_IOS)
   if (hardware_acceleration && codec_type == VideoCodecType::H264) {
     return TryInitDecoder(
         CreateVideoDecoder(clock, false, codec_type, native_video_output));
   }
-#endif
   return nullptr;
 }
 

@@ -16,6 +16,7 @@
 #include "av1_temporal_unit.h"
 #include "dav1d/dav1d_av1_decoder.h"
 #include "h26x_bitstream.h"
+#include "openh264/openh264_decoder.h"
 #include "minirtc_types.h"
 #include "native_video_frame.h"
 #include "cv_pixel_buffer_frame.h"
@@ -158,6 +159,7 @@ class VideoToolboxDecoder::Impl {
   bool PrepareNalus(const uint8_t* data, size_t size,
                     std::vector<uint8_t>& sample_data, bool& is_keyframe,
                     PictureParameterSets& picture_sets);
+  bool CanUseSoftwareFallback() const { return av1_ || !hevc_; }
   int UseSoftware(std::unique_ptr<ReceivedFrame> frame,
                   std::function<void(const DecodedFrame*)> callback, bool key);
   static void DecodeCallback(void* decompression_output_ref_con, void* source_frame_ref_con,
@@ -170,7 +172,7 @@ class VideoToolboxDecoder::Impl {
   const bool hevc_;
   const bool av1_;
   Av1Sequence av1_sequence_;
-  std::shared_ptr<Dav1dAv1Decoder> fallback_;
+  std::shared_ptr<MediaCodec> fallback_;
   std::atomic<bool> decode_failed_{false};
   std::atomic<uint64_t> submitted_frame_count_{0};
   std::atomic<uint64_t> decoded_frame_count_{0};
@@ -275,11 +277,11 @@ int VideoToolboxDecoder::Impl::Decode(
 #endif
 
   if (!data || !size) return -1;
+  if (auto fallback = std::atomic_load(&fallback_))
+    return fallback->Decode(std::move(received_frame), std::move(on_receive_decoded_frame));
   bool is_keyframe = false;
   std::vector<uint8_t> nal_sample;
   if (av1_) {
-    if (auto fallback = std::atomic_load(&fallback_))
-      return fallback->Decode(std::move(received_frame), std::move(on_receive_decoded_frame));
     Av1TemporalUnit unit;
     if (!ReadAv1TemporalUnit(data, size, av1_sequence_, unit)) return -1;
     if (unit.sequence_changed && decompression_session_) RequestRecovery(Recovery::FormatChanged);
@@ -291,6 +293,8 @@ int VideoToolboxDecoder::Impl::Decode(
     PictureParameterSets sets{};
     if (!PrepareNalus(data, size, nal_sample, is_keyframe, sets)) return -1;
     if (!sets[kPps]) return 0;  // Parameter sets can arrive before the picture.
+    if (!hevc_ && decode_failed_.load())
+      return UseSoftware(std::move(received_frame), std::move(on_receive_decoded_frame), is_keyframe);
     if (sets != format_sets_ && !UpdateH26xFormat(sets)) return -1;
     data = nal_sample.data();
     size = nal_sample.size();
@@ -303,7 +307,8 @@ int VideoToolboxDecoder::Impl::Decode(
     LOG_INFO("Creating {} decompression session at keyframe, reason={}",
              GetDecoderName(), RecoveryName(reason));
     if (!CreateSession()) {
-      if (av1_) return UseSoftware(std::move(received_frame), std::move(on_receive_decoded_frame), true);
+      if (CanUseSoftwareFallback())
+        return UseSoftware(std::move(received_frame), std::move(on_receive_decoded_frame), true);
       return -1;
     }
   }
@@ -370,7 +375,8 @@ int VideoToolboxDecoder::Impl::Decode(
   CFRelease(sample_buffer);
   if (status != noErr) {
     RequestRecovery(Recovery::DecodeError);
-    if (av1_) decode_failed_.store(true);
+    if (av1_ || (!hevc_ && decoded_frame_count_.load() == 0))
+      decode_failed_.store(true);
     LOG_ERROR("VTDecompressionSessionDecodeFrame failed, status: {}", status);
   } else {
     const uint64_t frame_count = ++submitted_frame_count_;
@@ -444,10 +450,20 @@ bool VideoToolboxDecoder::Impl::PrepareNalus(const uint8_t* data, size_t size,
 int VideoToolboxDecoder::Impl::UseSoftware(std::unique_ptr<ReceivedFrame> frame,
     std::function<void(const DecodedFrame*)> callback, bool key) {
   CloseSession();
-  auto decoder = std::make_shared<Dav1dAv1Decoder>(clock_, native_video_output_);
-  if (decoder->Init() != 0) return -1;
+  std::shared_ptr<MediaCodec> decoder;
+  if (av1_) {
+    decoder = std::make_shared<Dav1dAv1Decoder>(clock_, native_video_output_);
+  } else {
+    decoder = std::make_shared<OpenH264Decoder>(clock_, native_video_output_);
+  }
+  if (decoder->Init() != 0) {
+    LOG_ERROR("Software fallback decoder [{}] init failed",
+              decoder->GetDecoderName());
+    return -1;
+  }
   std::atomic_store(&fallback_, decoder);
-  LOG_WARN("VideoToolbox AV1 decode failed; switching to dav1d");
+  LOG_WARN("VideoToolbox {} decode failed; switching to {}",
+           av1_ ? "AV1" : "H.264", decoder->GetDecoderName());
   return key ? decoder->Decode(std::move(frame), std::move(callback)) : -1;
 }
 
@@ -516,52 +532,105 @@ bool VideoToolboxDecoder::Impl::CreateSession() {
   callback.decompressionOutputCallback = &DecodeCallback;
   callback.decompressionOutputRefCon = this;
 
-  CFMutableDictionaryRef decoder_spec = CFDictionaryCreateMutable(
-      kCFAllocatorDefault, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-  // Leave the simulator free to select its available software decoder.
+  auto try_create_session = [&](bool set_hw_hint, bool include_metal,
+                                bool include_iosurface,
+                                OSStatus* out_status) -> bool {
+    CFMutableDictionaryRef decoder_spec = nullptr;
+    if (set_hw_hint) {
+      decoder_spec = CFDictionaryCreateMutable(
+          kCFAllocatorDefault, 1, &kCFTypeDictionaryKeyCallBacks,
+          &kCFTypeDictionaryValueCallBacks);
+      // Leave the simulator free to select its available software decoder.
 #if TARGET_OS_IOS && !TARGET_OS_SIMULATOR
-  if (@available(iOS 17.0, *)) {
-    CFDictionarySetValue(
-        decoder_spec,
-        (hevc_ || av1_) ? kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder
-              : kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder,
-        kCFBooleanTrue);
-  }
+      if (@available(iOS 17.0, *)) {
+        CFDictionarySetValue(
+            decoder_spec,
+            (hevc_ || av1_)
+                ? kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder
+                : kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder,
+            kCFBooleanTrue);
+      }
 #elif !TARGET_OS_IOS
-  CFDictionarySetValue(
-      decoder_spec, (hevc_ || av1_) ? kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder
-                          : kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder,
-      kCFBooleanTrue);
+      CFDictionarySetValue(
+          decoder_spec,
+          (hevc_ || av1_)
+              ? kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder
+              : kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder,
+          kCFBooleanTrue);
 #endif
+    }
 
-  CFMutableDictionaryRef output_attributes = CFDictionaryCreateMutable(
-      kCFAllocatorDefault, 3, &kCFTypeDictionaryKeyCallBacks,
-      &kCFTypeDictionaryValueCallBacks);
-  int32_t pixel_format = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
-  CFNumberRef pixel_format_number = CFNumberCreate(
-      kCFAllocatorDefault, kCFNumberSInt32Type, &pixel_format);
-  CFDictionarySetValue(output_attributes, kCVPixelBufferPixelFormatTypeKey,
-                       pixel_format_number);
-  CFDictionarySetValue(output_attributes, kCVPixelBufferMetalCompatibilityKey,
-                       kCFBooleanTrue);
-  CFDictionaryRef io_surface_properties = CFDictionaryCreate(
-      kCFAllocatorDefault, nullptr, nullptr, 0,
-      &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-  CFDictionarySetValue(output_attributes, kCVPixelBufferIOSurfacePropertiesKey,
-                       io_surface_properties);
+    CFMutableDictionaryRef output_attributes = CFDictionaryCreateMutable(
+        kCFAllocatorDefault, 3, &kCFTypeDictionaryKeyCallBacks,
+        &kCFTypeDictionaryValueCallBacks);
+    int32_t pixel_format = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+    CFNumberRef pixel_format_number = CFNumberCreate(
+        kCFAllocatorDefault, kCFNumberSInt32Type, &pixel_format);
+    CFDictionarySetValue(output_attributes, kCVPixelBufferPixelFormatTypeKey,
+                         pixel_format_number);
+    if (include_metal) {
+      CFDictionarySetValue(output_attributes,
+                           kCVPixelBufferMetalCompatibilityKey, kCFBooleanTrue);
+    }
+    CFDictionaryRef io_surface_properties = nullptr;
+    if (include_iosurface) {
+      io_surface_properties = CFDictionaryCreate(
+          kCFAllocatorDefault, nullptr, nullptr, 0,
+          &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+      CFDictionarySetValue(output_attributes,
+                           kCVPixelBufferIOSurfacePropertiesKey,
+                           io_surface_properties);
+    }
 
-  const OSStatus status = VTDecompressionSessionCreate(nullptr, format_desc_, decoder_spec,
-                                                       output_attributes, &callback,
-                                                       &decompression_session_);
-  CFRelease(io_surface_properties);
-  CFRelease(pixel_format_number);
-  CFRelease(output_attributes);
-  CFRelease(decoder_spec);
-  if (status != noErr) {
-    LOG_ERROR("Failed to create VideoToolbox decompression session, status: {}",
-              status);
+    const OSStatus status = VTDecompressionSessionCreate(
+        nullptr, format_desc_, decoder_spec, output_attributes, &callback,
+        &decompression_session_);
+    if (io_surface_properties) CFRelease(io_surface_properties);
+    CFRelease(pixel_format_number);
+    CFRelease(output_attributes);
+    if (decoder_spec) CFRelease(decoder_spec);
+    if (out_status) *out_status = status;
+    return status == noErr;
+  };
+
+  OSStatus status = noErr;
+  if (hevc_ || av1_) {
+    if (!try_create_session(true, true, true, &status)) {
+      LOG_ERROR("Failed to create VideoToolbox decompression session, status: {}",
+                status);
+      return false;
+    }
+    return true;
   }
-  return status == noErr;
+
+  // H.264 按级降级：优先硬解+Metal+IOSurface，失败时逐级去掉提示键以兼容软解环境。
+  struct SessionTier {
+    const char* name;
+    bool set_hw_hint;
+    bool include_metal;
+    bool include_iosurface;
+  };
+  constexpr SessionTier kH264Tiers[] = {
+      {"default(hw+metal+iosurface)", true, true, true},
+      {"soft(iosurface)", false, false, true},
+      {"soft(minimal)", false, false, false},
+  };
+  for (size_t i = 0; i < sizeof(kH264Tiers) / sizeof(kH264Tiers[0]); ++i) {
+    const auto& tier = kH264Tiers[i];
+    if (try_create_session(tier.set_hw_hint, tier.include_metal,
+                           tier.include_iosurface, &status)) {
+      if (i > 0) {
+        LOG_WARN("Created VideoToolbox H.264 session via fallback tier [{}]",
+                 tier.name);
+      }
+      return true;
+    }
+    LOG_WARN("VideoToolbox H.264 session tier [{}] failed, status: {}",
+             tier.name, status);
+  }
+  LOG_ERROR("Failed to create VideoToolbox H.264 decompression session across all tiers, last status: {}",
+            status);
+  return false;
 }
 
 void VideoToolboxDecoder::Impl::DecodeCallback(void* decompression_output_ref_con,
@@ -587,7 +656,8 @@ void VideoToolboxDecoder::Impl::DecodeCallback(void* decompression_output_ref_co
   }
 
   if (status != noErr) {
-    if (impl->av1_) impl->decode_failed_.store(true);
+    if (impl->av1_ || (!impl->hevc_ && impl->decoded_frame_count_.load() == 0))
+      impl->decode_failed_.store(true);
     impl->RequestRecovery(Recovery::DecodeError);
     LOG_ERROR("Decode callback received error status: {}", status);
     // The last frame before an idle interval may be the failed one.
