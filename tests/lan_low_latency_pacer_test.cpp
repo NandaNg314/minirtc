@@ -61,47 +61,72 @@ int main() {
                  "must not enable on relay path");
   }
 
-  // 3. Must stay inactive when RTT exceeds entry threshold (10 ms).
+  // 3. Must stay inactive when RTT exceeds entry threshold (20 ms).
   {
-    auto in = HealthyLanInput(1300, 12);
+    auto in = HealthyLanInput(1300, 22);
     ok &= Expect(!policy.Evaluate(in, &reason) && !policy.active(),
-                 "must not enable when RTT > 10 ms");
+                 "must not enable when RTT > 20 ms");
   }
 
-  // 4. Activates on healthy host-direct UDP LAN with RTT <= 10 ms.
+  // 4. Activates on healthy host-direct UDP LAN with RTT <= 20 ms (including Wi-Fi LAN).
   {
-    auto in = HealthyLanInput(1400, 3);
+    auto in = HealthyLanInput(1400, 16);
     ok &= Expect(policy.Evaluate(in, &reason) && policy.active(),
-                 "should enable on healthy host-direct LAN");
+                 "should enable on healthy host-direct Wi-Fi/wired LAN");
     ok &= Expect(reason && std::string(reason) == "healthy_host_direct_lan",
                  "enable transition reason mismatch");
   }
 
-  // 5. Hysteresis: remains active up to 15 ms, exits immediately above 15 ms.
+  // 5. Hysteresis & spike filter: remains active up to 35 ms, absorbs isolated
+  //    Wi-Fi DTIM spikes (36..100 ms), exits on 3 consecutive high-RTT samples
+  //    or an immediate >100 ms stall.
   {
-    auto in = HealthyLanInput(1500, 14);
+    auto in = HealthyLanInput(1500, 34);
     ok &= Expect(!policy.Evaluate(in, &reason) && policy.active(),
-                 "should remain active within RTT hysteresis band (<= 15 ms)");
+                 "should remain active within RTT hysteresis band (<= 35 ms)");
 
-    in = HealthyLanInput(1600, 16);
+    // Single 55 ms Wi-Fi spike should be absorbed, then cleared by normal RTT.
+    in = HealthyLanInput(1550, 55);
+    ok &= Expect(!policy.Evaluate(in, &reason) && policy.active(),
+                 "single 55 ms Wi-Fi spike must not immediately disable LAN pacing");
+    in = HealthyLanInput(1600, 8);
+    ok &= Expect(!policy.Evaluate(in, &reason) && policy.active(),
+                 "healthy sample must reset consecutive high-RTT counter");
+
+    // Three consecutive >35 ms samples must exit.
+    ok &= Expect(!policy.Evaluate(HealthyLanInput(1650, 42), &reason) && policy.active(),
+                 "1st consecutive >35 ms sample stays active");
+    ok &= Expect(!policy.Evaluate(HealthyLanInput(1700, 45), &reason) && policy.active(),
+                 "2nd consecutive >35 ms sample stays active");
+    in = HealthyLanInput(1750, 48);
     ok &= Expect(policy.Evaluate(in, &reason) && !policy.active(),
-                 "should exit immediately when RTT > 15 ms");
+                 "3rd consecutive >35 ms sample must exit");
     ok &= Expect(reason && std::string(reason) == "rtt_exceeded",
                  "RTT exit reason mismatch");
   }
 
-  // 6. Cooldown prevents rapid flapping for 2 seconds after health fallback.
+  // 6. Cooldown prevents rapid flapping for 1 second after health fallback.
   {
-    auto in = HealthyLanInput(3500, 3);
+    auto in = HealthyLanInput(2700, 3);
     ok &= Expect(!policy.Evaluate(in, &reason) && !policy.active(),
-                 "must stay disabled during 2 s cooldown");
+                 "must stay disabled during 1 s cooldown");
 
-    in = HealthyLanInput(3600, 3);
+    in = HealthyLanInput(2750, 3);
     ok &= Expect(policy.Evaluate(in, &reason) && policy.active(),
-                 "should re-enable once 2 s cooldown expires");
+                 "should re-enable once 1 s cooldown expires");
+
+    // Extreme single spike (>100 ms) still exits immediately.
+    in = HealthyLanInput(2800, 120);
+    ok &= Expect(policy.Evaluate(in, &reason) && !policy.active(),
+                 "extreme >100 ms RTT spike must exit immediately");
+    ok &= Expect(reason && std::string(reason) == "rtt_exceeded",
+                 "extreme RTT exit reason mismatch");
+    policy.Reset();
+    ok &= Expect(policy.Evaluate(HealthyLanInput(2900, 5), &reason) && policy.active(),
+                 "should re-enable after Reset");
   }
 
-  // 7. Immediate fallback on overuse, packet loss, cwnd pushback, or route switch.
+  // 7. Immediate fallback on overuse, packet loss, sustained cwnd pushback, or route switch.
   {
     auto in = HealthyLanInput(3700, 3);
     in.overusing = true;
@@ -126,10 +151,16 @@ int main() {
     ok &= Expect(policy.Evaluate(HealthyLanInput(4000, 3)) && policy.active(),
                  "should re-enable after reset");
 
-    in = HealthyLanInput(4100, 3);
+    // Mild transient pushback (0.90) during a large frame is tolerated, severe (<0.85) exits.
+    in = HealthyLanInput(4050, 3);
     in.encoding_rate_ratio = 0.90;
+    ok &= Expect(!policy.Evaluate(in, &reason) && policy.active(),
+                 "mild 0.90 cwnd pushback should not disable LAN pacing");
+
+    in = HealthyLanInput(4100, 3);
+    in.encoding_rate_ratio = 0.80;
     ok &= Expect(policy.Evaluate(in, &reason) && !policy.active(),
-                 "must exit immediately on cwnd pushback");
+                 "must exit immediately on severe cwnd pushback (<0.85)");
     ok &= Expect(reason && std::string(reason) == "cwnd_pushback",
                  "cwnd pushback exit reason mismatch");
 

@@ -14,6 +14,7 @@ constexpr int64_t kLossUpdateInterval = 1000;
 constexpr TimeDelta kRoutedFeedbackTimeout = TimeDelta::Seconds(1);
 constexpr TimeDelta kRoutedRttHeadroom = TimeDelta::Millis(15);
 constexpr TimeDelta kRoutedMaxRtt = TimeDelta::Millis(100);
+constexpr double kRoutedMinEncodingRateRatio = 0.99;
 // Short gaps between bursts of congestion can look loss-free. Require
 // a longer quiet period for the much longer relay probe trains.
 constexpr TimeDelta kDirectLowQueueWindow = TimeDelta::Seconds(4);
@@ -189,6 +190,9 @@ NetworkControlUpdate CongestionControl::OnProcessInterval(ProcessInterval msg) {
 
   // Publish the current estimate before evaluating periodic ALR probes.
   MaybeTriggerOnNetworkChanged(&update, msg.at_time);
+  const double min_encoding_ratio =
+      host_direct_path_ ? LanLowLatencyPolicy::kMinEncodingRateRatio
+                        : kRoutedMinEncodingRateRatio;
   const bool clean_recovery =
       clean_routed_since_.IsFinite() &&
       msg.at_time - clean_routed_since_ >= TimeDelta::Seconds(1) &&
@@ -197,7 +201,7 @@ NetworkControlUpdate CongestionControl::OnProcessInterval(ProcessInterval msg) {
       msg.at_time >= last_video_send_ &&
       msg.at_time - last_video_send_ < kRoutedFeedbackTimeout &&
       !loss_tracker_.recent().lost && !last_estimated_fraction_loss_ &&
-      encoding_rate_ratio_ >= LanLowLatencyPolicy::kMinEncodingRateRatio;
+      encoding_rate_ratio_ >= min_encoding_ratio;
   const auto low_queue_window =
       relay_path_ ? kRelayLowQueueWindow : kDirectLowQueueWindow;
   const bool fast_recovery = clean_recovery && low_queue_since_.IsFinite() &&
@@ -487,22 +491,28 @@ NetworkControlUpdate CongestionControl::OnTransportPacketsFeedback(
   NetworkControlUpdate update;
 
   // Routed P2P and TURN probes require recent video and little RTT growth
-  // relative to the current route. LAN pacing has its own eligibility rules.
-  const bool routed_video =
-      !host_direct_path_ && report.feedback_time >= last_video_send_ &&
+  // relative to the current route. Host-direct LAN paths also qualify for
+  // clean recovery probes when video is active and wire RTT stays within LAN bounds.
+  const bool recent_video =
+      report.feedback_time >= last_video_send_ &&
       report.feedback_time - last_video_send_ < kRoutedFeedbackTimeout;
+  const bool routed_video = !host_direct_path_ && recent_video;
+  const bool direct_video = host_direct_path_ && recent_video;
   const bool low_delay = host_direct_path_
-      ? min_wire_rtt <= LanLowLatencyPolicy::kExitMaxRtt
+      ? direct_video && min_wire_rtt <= LanLowLatencyPolicy::kExitMaxRtt
       : routed_video && routed_min_rtt_.IsFinite() &&
             min_wire_rtt <= kRoutedMaxRtt &&
             min_wire_rtt <= routed_min_rtt_ + kRoutedRttHeadroom;
   if (routed_video) routed_min_rtt_ = std::min(routed_min_rtt_, min_wire_rtt);
+  const double min_encoding_ratio =
+      host_direct_path_ ? LanLowLatencyPolicy::kMinEncodingRateRatio
+                        : kRoutedMinEncodingRateRatio;
   const bool clean_feedback = low_delay &&
       feedbacks.size() == report.packet_feedbacks.size() &&
       !loss_tracker_.recent().lost && !bandwidth_estimation_->fraction_loss() &&
       bandwidth_estimation_->loss_based_state() != LossBasedState::kDecreasing &&
       !bandwidth_estimation_->IsRttAboveLimit() &&
-      encoding_rate_ratio_ >= LanLowLatencyPolicy::kMinEncodingRateRatio &&
+      encoding_rate_ratio_ >= min_encoding_ratio &&
       (!current_data_window_ || outstanding_data_ <= *current_data_window_);
   // Only direct paths defer the AIMD cut for sparse desktop traffic.
   // Qualifying for a recovery probe must not delay overuse backoff on TURN.
@@ -513,7 +523,7 @@ NetworkControlUpdate CongestionControl::OnTransportPacketsFeedback(
       report, acknowledged_bitrate, probe_bitrate, alr_start_time.has_value(),
       confirm_alr_backoff);
 
-  if (!routed_video || !clean_feedback ||
+  if ((!routed_video && !direct_video) || !clean_feedback ||
       result.delay_detector_state != BandwidthUsage::kBwNormal) {
     clean_routed_since_ = low_queue_since_ = Timestamp::MinusInfinity();
   } else {
@@ -522,8 +532,11 @@ NetworkControlUpdate CongestionControl::OnTransportPacketsFeedback(
     // The fastest packet is enough for the original direct retry. It can
     // hide a growing queue behind it, so check the whole report before
     // enabling additional probes. Missing timing also breaks this window.
-    if (max_wire_rtt > kRoutedMaxRtt ||
-        max_wire_rtt > routed_min_rtt_ + kRoutedRttHeadroom) {
+    const bool high_queue_rtt = host_direct_path_
+        ? max_wire_rtt > LanLowLatencyPolicy::kExitMaxRtt
+        : (max_wire_rtt > kRoutedMaxRtt ||
+           max_wire_rtt > routed_min_rtt_ + kRoutedRttHeadroom);
+    if (high_queue_rtt) {
       low_queue_since_ = Timestamp::MinusInfinity();
     } else if (!low_queue_since_.IsFinite()) {
       low_queue_since_ = report.feedback_time;

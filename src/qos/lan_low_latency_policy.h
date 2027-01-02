@@ -19,11 +19,15 @@ namespace minirtc {
 class LanLowLatencyPolicy {
  public:
   static constexpr webrtc::TimeDelta kEnterMaxRtt =
-      webrtc::TimeDelta::Millis(10);
+      webrtc::TimeDelta::Millis(20);
   static constexpr webrtc::TimeDelta kExitMaxRtt =
-      webrtc::TimeDelta::Millis(15);
+      webrtc::TimeDelta::Millis(35);
+  // 吸收 Wi-Fi DTIM / 空口聚合导致的单次瞬时 RTT 毛刺，连续超限或极端高延迟才退出。
+  static constexpr int kRttExitConsecutiveSamples = 3;
+  static constexpr webrtc::TimeDelta kImmediateExitRtt =
+      webrtc::TimeDelta::Millis(100);
   static constexpr webrtc::TimeDelta kCooldownAfterFallback =
-      webrtc::TimeDelta::Seconds(2);
+      webrtc::TimeDelta::Seconds(1);
   // Allow four 250 ms feedback intervals before returning to normal pacing.
   static constexpr webrtc::TimeDelta kMaxFeedbackAge =
       webrtc::TimeDelta::Seconds(1);
@@ -37,7 +41,9 @@ class LanLowLatencyPolicy {
       webrtc::TimeDelta::Millis(1);
   static constexpr webrtc::TimeDelta kDefaultMaxHoldBackWindow =
       webrtc::TimeDelta::Millis(5);
-  static constexpr double kMinEncodingRateRatio = 0.99;
+  // 起步低码率遇到 2.5K 大帧时 encoding_rate_ratio 可能短暂降至 0.90~0.95，
+  // 保持 100 Mbps 快速排空可避免越拥塞越降速的乒乓循环。
+  static constexpr double kMinEncodingRateRatio = 0.85;
 
   struct Input {
     webrtc::Timestamp at_time = webrtc::Timestamp::MinusInfinity();
@@ -57,6 +63,7 @@ class LanLowLatencyPolicy {
 
   void Reset() {
     active_ = false;
+    consecutive_high_rtt_ = 0;
     cooldown_until_ = webrtc::Timestamp::MinusInfinity();
   }
 
@@ -72,11 +79,18 @@ class LanLowLatencyPolicy {
                          in.encoding_rate_ratio >= kMinEncodingRateRatio;
 
     if (active_) {
-      if (path_ok && feedback_ok && healthy &&
-          in.round_trip_time <= kExitMaxRtt) {
-        return false;
+      if (path_ok && feedback_ok && healthy) {
+        if (in.round_trip_time <= kExitMaxRtt) {
+          consecutive_high_rtt_ = 0;
+          return false;
+        }
+        if (in.round_trip_time <= kImmediateExitRtt &&
+            ++consecutive_high_rtt_ < kRttExitConsecutiveSamples) {
+          return false;
+        }
       }
       active_ = false;
+      consecutive_high_rtt_ = 0;
       if (path_ok && in.at_time.IsFinite()) {
         cooldown_until_ = in.at_time + kCooldownAfterFallback;
       }
@@ -106,6 +120,7 @@ class LanLowLatencyPolicy {
     if (path_ok && feedback_ok && healthy &&
         in.round_trip_time <= kEnterMaxRtt && cooldown_expired) {
       active_ = true;
+      consecutive_high_rtt_ = 0;
       if (transition_reason) {
         *transition_reason = "healthy_host_direct_lan";
       }
@@ -342,6 +357,7 @@ class LanLowLatencyPolicy {
   }
 
   bool active_ = false;
+  int consecutive_high_rtt_ = 0;
   webrtc::Timestamp cooldown_until_ = webrtc::Timestamp::MinusInfinity();
 };
 
