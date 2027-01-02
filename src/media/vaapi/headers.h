@@ -201,7 +201,7 @@ inline void AvcSlice(Device& d, int index, int idr_id) {
 inline void HevcHeaders(Device& d,
                         const VAEncSequenceParameterBufferHEVC& seq) {
   auto profile = [&](Header& s) {
-    s.Put(1, 8);
+    s.Put(seq.general_tier_flag ? 0x21 : 0x01, 8);
     s.Put(0x60000000, 32);  // Main, Main-compatible
     s.Put(9, 4);
     s.Put(0, 32);

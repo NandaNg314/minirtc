@@ -35,8 +35,15 @@ class HardwareEncoder {
     }
     bitrate_ = bitrate;
     fps_ = fps;
-    if (force || index_ >= interval_) index_ = 0;
+    const bool high_tier =
+        codec_ == VideoCodecType::H265 && bitrate > 40'000'000;
+    // Only force an immediate IDR when upgrading Main -> High tier. High tier
+    // remains valid below 40 Mbps and steps back down on the next keyframe.
+    if (force || index_ >= interval_ ||
+        (codec_ == VideoCodecType::H265 && high_tier && !hevc_high_tier_))
+      index_ = 0;
     const bool key = !index_;
+    if (key && codec_ == VideoCodecType::H265) hevc_high_tier_ = high_tier;
     if (failed || !device_.Upload(input)) return std::nullopt;
     device_.stage = "parameters";
     device_.ClearBuffers();
@@ -160,6 +167,8 @@ class HardwareEncoder {
       VAEncSequenceParameterBufferHEVC seq{};
       seq.general_profile_idc = 1;
       seq.general_level_idc = 153;
+      // HEVC Level 5.1 Main tier caps at 40 Mbps; High tier covers up to 160 Mbps.
+      seq.general_tier_flag = hevc_high_tier_ ? 1 : 0;
       seq.intra_period = seq.intra_idr_period = interval_;
       seq.ip_period = 1;
       seq.bits_per_second = bitrate_;
@@ -219,6 +228,7 @@ class HardwareEncoder {
 
   VideoCodecType codec_;
   int bitrate_ = 0, fps_ = 0, index_ = 0, idr_id_ = 0;
+  bool hevc_high_tier_ = false;
   VAPictureH264 previous_h264_{};
   VAPictureHEVC previous_hevc_{};
   std::vector<uint8_t> bytes_;
@@ -236,7 +246,10 @@ class VaEncoder final : public MediaCodec {
     config_ = config;
     auto& device = hardware_->device_;
     limits_ = device.limits;
-    hardware_->interval_ = std::clamp(config.key_frame_interval, 1, 32767);
+    // Packed HEVC SPS uses 12-bit POC, so cap GOP length below 4096 to avoid wrap.
+    hardware_->interval_ = std::clamp(
+        config.key_frame_interval, 1,
+        codec_ == VideoCodecType::H265 ? 4095 : 32767);
     const auto [w, h] =
         PrepareEncodeResolution(config.init_width, config.init_height);
     if (SetTargetBitrate(config.init_bitrate) ||

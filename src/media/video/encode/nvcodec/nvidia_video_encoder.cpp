@@ -324,7 +324,9 @@ int NvidiaVideoEncoder::Encode(
       if (was_directx && InitBackend(config, false) == 0)
         return Encode(raw_frame, std::move(on_encoded_image));
 #else
-      if (codec_ != VideoCodecType::AV1 && codec_ != VideoCodecType::H265) return -1;
+      if (codec_ != VideoCodecType::AV1 && codec_ != VideoCodecType::H265 &&
+          codec_ != VideoCodecType::H264)
+        return -1;
       ReleaseEncoderResources();
 #endif
     }
@@ -344,7 +346,9 @@ int NvidiaVideoEncoder::Encode(
       return -1;
     }
 #else
-    if (codec_ != VideoCodecType::AV1 && codec_ != VideoCodecType::H265) return -1;
+    if (codec_ != VideoCodecType::AV1 && codec_ != VideoCodecType::H265 &&
+        codec_ != VideoCodecType::H264)
+      return -1;
     std::shared_ptr<MediaCodec> replacement =
         VideoEncoderFactory::CreateInitializedVideoEncoder(clock_, config, false, codec_);
     if (!replacement) return -1;

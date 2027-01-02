@@ -58,8 +58,10 @@ int SvtAv1Encoder::Init(const MediaCodecConfig& config) {
   frame_width_ = width;
   frame_height_ = height;
   max_bitrate_ = config.max_bitrate;
-  target_bitrate_ =
-      ClampEncoderTargetBitrate(config.average_bitrate, max_bitrate_);
+  target_bitrate_ = std::min(
+      ClampEncoderTargetBitrate(config.average_bitrate, max_bitrate_),
+      kMaxSvtBitrateBps);
+  if (target_bitrate_ <= 0) return -1;
   max_fps_ = config.max_frame_rate;
   level_ = config.av1_level;
   key_frame_interval_ = config.key_frame_interval;
@@ -88,6 +90,8 @@ int SvtAv1Encoder::Init(const MediaCodecConfig& config) {
 }
 
 int SvtAv1Encoder::Reconfigure(uint32_t frame_width, uint32_t frame_height) {
+  target_bitrate_ = std::min(target_bitrate_, kMaxSvtBitrateBps);
+  if (target_bitrate_ <= 0) return -1;
   Release();
   EbSvtAv1EncConfiguration config{};
   EbErrorType ret = svt_av1_enc_init_handle(&svt_av1_encoder_, &config);
@@ -324,15 +328,15 @@ int SvtAv1Encoder::SetTargetBitrate(int bitrate) {
   if (!svt_av1_encoder_ || bitrate <= 0) {
     return -1;
   }
-  const int target_bitrate =
-      ClampEncoderTargetBitrate(bitrate, max_bitrate_);
+  const int target_bitrate = std::min(
+      ClampEncoderTargetBitrate(bitrate, max_bitrate_), kMaxSvtBitrateBps);
   if (target_bitrate != bitrate) {
-    LOG_WARN("SVT-AV1 target bitrate clamped: requested={} max={}", bitrate,
-             max_bitrate_);
+    LOG_WARN("SVT-AV1 target bitrate clamped: requested={} max={} svt_cap={}",
+             bitrate, max_bitrate_, kMaxSvtBitrateBps);
   }
 
-  // An invalid rate event makes SVT end the stream. Reject it at the setter.
-  if (target_bitrate <= 0 || target_bitrate > kMaxSvtBitrateBps) return -1;
+  // An invalid rate event makes SVT end the stream.
+  if (target_bitrate <= 0) return -1;
   target_bitrate_ = target_bitrate;
   if (target_bitrate_ < applied_bitrate_ + applied_bitrate_ / 4) {
     raise_since_ms_ = -1;

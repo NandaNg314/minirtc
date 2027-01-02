@@ -27,7 +27,6 @@ class VaDecoder final : public MediaCodec {
     if (auto codec = std::atomic_load(&fallback_))
       return codec->RecoverAtKeyFrame();
     ResetParser();
-    failed_delta_ = false;
   }
 
   int Decode(std::unique_ptr<ReceivedFrame> frame,
@@ -86,7 +85,7 @@ class VaDecoder final : public MediaCodec {
       out.SetCapturedTimestamp(frame->CapturedTimestamp());
       out.SetReceivedTimestamp(frame->ReceivedTimestamp());
       out.SetDecodedTimestamp(clock_->CurrentTime());
-      if (frame->IsKeyFrame()) failed_delta_ = false;
+      if (!frame->IsKeyFrame()) failed_delta_ = false;
       callback(&out);
       return 0;
     } catch (const InvalidStream&) {

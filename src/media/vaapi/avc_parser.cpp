@@ -116,12 +116,11 @@ VASliceParameterBufferH264 AvcParser::Slice(const Nal& n, bool first) {
     slice.num_ref_idx_l0_active_minus1 = count - 1;
     auto list = refs_;
     if (b.Read()) {
-      Require(count <= int(list.size()));
       int pos = 0, number = num;
       for (;;) {
         auto op = b.Ue(3);
         if (op == 3) break;
-        Require(op < 2 && pos < count && pos < int(list.size()));
+        Require(op < 2 && pos < count && pos <= int(list.size()));
         int diff = 1 + b.Ue((1 << frame_bits) - 1);
         number = (number + (op ? diff : -diff)) & ((1 << frame_bits) - 1);
         auto it = std::find_if(refs_.begin(), refs_.end(), [&](auto& ref) {
@@ -135,8 +134,10 @@ VASliceParameterBufferH264 AvcParser::Slice(const Nal& n, bool first) {
         list.insert(list.begin() + pos++, *it);
       }
     }
-    Require(int(list.size()) >= count);
-    std::copy_n(list.begin(), count, slice.RefPicList0);
+    // H.264 allows active_l0 count > refs_.size() when trailing entries are
+    // unused (kept as VA_PICTURE_H264_INVALID) or duplicated by modification.
+    std::copy_n(list.begin(), std::min<int>(count, int(list.size())),
+                slice.RefPicList0);
     if (p.weighted_pred_flag) {
       slice.luma_log2_weight_denom = b.Ue(7);
       slice.chroma_log2_weight_denom = b.Ue(7);
